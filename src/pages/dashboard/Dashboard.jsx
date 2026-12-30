@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { toast } from 'react-toastify';
 import { 
   getDashboardSummaryApi, 
+  getChildrenApi,
   getMenusApi, 
   getMenusForChildApi, 
   getMenuDetailApi,
@@ -13,9 +14,14 @@ import {
   getOrderedDatesApi,
   addChildApi
 } from '../../services/api';
+import { extractErrorInfo, getStoredTenant } from '../../utils/validation';
 import { ShimmerStats, ShimmerCards } from '../../components/Shimmer';
 import AddonModal from '../../components/AddonModal';
 import CreateChildModal from '../../components/CreateChildModal';
+import VerifyGradeModal from '../../components/VerifyGradeModal';
+import NutritionModal from '../../components/NutritionModal';
+import AdsBanner from '../../components/AdsBanner';
+import CustomSelect from '../../components/CustomSelect';
 
 const AVATARS = ['#006D77', '#E29578', '#4A90D9', '#9B59B6', '#F4A261', '#2A9D8F'];
 
@@ -196,48 +202,62 @@ export function getMonthGridDays(baseDateOrString) {
   return grid;
 }
 
+// Backend size contract: 0/null = Regular, 1 = Small, 2 = Large
 export const getPriceBySize = (item, sizeId) => {
-  const price = Number(item?.price ?? item?.sp ?? 0);
+  const basePrice = Number(item?.pricing?.regular ?? item?.price ?? item?.sp ?? 0);
   const delta = Number(item?.delta ?? 0);
 
-  switch (sizeId) {
-    case 0: return Math.max(0, price - delta); // Small
-    case 1: return price;                      // Regular
-    case 2: return price + delta;              // Large
-    default: return price;
+  switch (Number(sizeId)) {
+    case 1: { // Small
+      const sps = item?.pricing?.small ?? item?.sps;
+      if (sps !== undefined && sps !== null && Number(sps) > 0) return Number(sps);
+      return Math.max(0, basePrice - delta);
+    }
+    case 2: { // Large
+      const spl = item?.pricing?.large ?? item?.spl;
+      if (spl !== undefined && spl !== null && Number(spl) > 0) return Number(spl);
+      return basePrice + delta;
+    }
+    case 0: // Regular
+    default:
+      return basePrice;
   }
 };
 
 export const getSizeName = (sizeId) => {
-  switch (sizeId) {
-    case 0: return 'Small';
-    case 1: return 'Regular';
+  switch (Number(sizeId)) {
+    case 1: return 'Small';
     case 2: return 'Large';
+    case 0:
     default: return 'Regular';
   }
 };
 
-export const parseAvailableSizes = (sizeStr) => {
+export const parseAvailableSizes = (sizeStr, item = null) => {
   if (sizeStr === null || sizeStr === undefined || sizeStr === '') {
-    return [0, 1, 2];
+    // Check if sps/spl/pricing specify available sizes
+    const sizes = [0];
+    if (item && (Number(item.sps) > 0 || Number(item.pricing?.small) > 0)) sizes.push(1);
+    if (item && (Number(item.spl) > 0 || Number(item.pricing?.large) > 0)) sizes.push(2);
+    return sizes.length > 1 ? sizes : [1, 0, 2];
   }
   if (typeof sizeStr === 'string' && sizeStr.includes('|')) {
     const parsed = sizeStr.split('|').filter(Boolean).map(s => parseInt(s, 10)).filter(n => !isNaN(n));
     if (parsed.length > 0) {
-      if (!parsed.includes(1)) {
-        parsed.push(1);
-        parsed.sort((a, b) => a - b);
+      if (!parsed.includes(0)) {
+        parsed.unshift(0);
       }
       return parsed;
     }
   }
-  return [0, 1, 2];
+  return [1, 0, 2];
 };
 
 function formatMenuItem(item, index) {
-  const rawPrice = parseFloat(item.price || item.sp || item.amount || 0);
+  const rawPrice = parseFloat(item.pricing?.regular ?? item.price ?? item.sp ?? item.amount ?? 0);
   const delta = item.delta !== undefined && item.delta !== null ? parseFloat(item.delta) : 0;
-  const availableSizes = parseAvailableSizes(item.size);
+  const availableSizes = parseAvailableSizes(item.size, item);
+  const hasNutrition = item.nutrition && typeof item.nutrition === 'object' && Object.keys(item.nutrition).length > 0;
 
   return {
     id: item.id || item.itemId || (51 + index),
@@ -248,7 +268,14 @@ function formatMenuItem(item, index) {
     availableSizes,
     price: rawPrice,
     sp: parseFloat(item.sp || item.price || 0),
+    sps: item.sps !== undefined && item.sps !== null ? parseFloat(item.sps) : null,
+    spl: item.spl !== undefined && item.spl !== null ? parseFloat(item.spl) : null,
+    pricing: item.pricing || null,
     delta,
+    nutrition: hasNutrition ? item.nutrition : null,
+    multiAddon: Boolean(item.multiAddon),
+    isDefault: Boolean(item.isDefault),
+    itemOrder: item.itemOrder ?? index,
     image: item.image || item.photoUrl || item.imageUrl || `https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=120&q=80`,
     isVegetarian: !!(item.veg || item.isVegetarian || item.is_vegetarian),
     isVegan: !!(item.vegan || item.isVegan || item.is_vegan),
@@ -374,9 +401,11 @@ function parseApiMenuData(rawData, visibleDays = []) {
   return result;
 }
 
-const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart, refreshCart }) => {
+const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart, refreshCart, tenantConfig: propTenantConfig }) => {
+  const tenantConfig = propTenantConfig || getStoredTenant();
   const navigate = useNavigate();
   const [summary, setSummary] = useState(null);
+  const [childrenDetailsMap, setChildrenDetailsMap] = useState({});
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -387,12 +416,30 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
   const [monthOffset, setMonthOffset] = useState(0); // 0 = current month, 1 = next month, -1 = prev month
   const [selectedMonth, setSelectedMonth] = useState('');
   const [selectedMenuIdMap, setSelectedMenuIdMap] = useState({});
+  const [selectedMealPlanMap, setSelectedMealPlanMap] = useState({});
+  const [menuErrorMap, setMenuErrorMap] = useState({});
   const [copyFromStudentMap, setCopyFromStudentMap] = useState({});
   const [apiMenus, setApiMenus] = useState({});
   const [childMenusMap, setChildMenusMap] = useState({});
   const [loadingMenu, setLoadingMenu] = useState(false);
   const [addingToCartChildId, setAddingToCartChildId] = useState(null);
   const [childNotes, setChildNotes] = useState({});
+
+  // New modals: Verify Grade, Nutrition Facts, Allergy Acknowledgement, Missing Meal Plan Dates
+  const [verifyGradeChild, setVerifyGradeChild] = useState(null);
+  const [nutritionModalItem, setNutritionModalItem] = useState(null);
+  const [allergyAckModal, setAllergyAckModal] = useState({
+    isOpen: false,
+    child: null,
+    warnings: [],
+    pendingPayload: null,
+    pendingMeta: null,
+  });
+  const [missingDatesModal, setMissingDatesModal] = useState({
+    isOpen: false,
+    message: '',
+    missingDates: [],
+  });
 
   // In-flight guard to prevent multiple concurrent fetches for the same child
   const fetchingChildRef = useRef(new Set());
@@ -462,6 +509,8 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
     if (!numId) return;
 
     setSelectedMenuIdMap(prev => ({ ...prev, [childId]: numId }));
+    setSelectedMealPlanMap(prev => ({ ...prev, [childId]: '' }));
+    setMenuErrorMap(prev => ({ ...prev, [childId]: '' }));
 
     const childMenus = childMenusMap[childId] || [];
     const targetMenu = childMenus.find(m => parseInt(m.id, 10) === numId);
@@ -485,6 +534,16 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
           [childId]: {}
         }));
         toast.info(`Switched to: ${targetMenu?.title || targetMenu?.name || 'Selected Menu'}`);
+      } else if (detailRes.status === 'rejected') {
+        const info = extractErrorInfo(detailRes.reason);
+        if (info.errorCode === 'err_configGet_3' || info.status === 403) {
+          const msg = info.message || 'This student is not eligible for the selected program menu.';
+          setMenuErrorMap(prev => ({ ...prev, [childId]: msg }));
+          setApiMenus(prev => ({ ...prev, [childId]: { config: [] } }));
+          toast.error(msg);
+        } else {
+          toast.error(info.message || 'Could not load menu items for the selected menu.');
+        }
       }
 
       if (dateRes.status === 'fulfilled' && dateRes.value) {
@@ -506,32 +565,22 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
   const fetchMenuForChild = async (childId, force = false) => {
     if (childId === null || childId === undefined) return;
 
-    // Return immediately if data is already present in state and not forced
     if (!force && childMenusMap[childId] && apiMenus[childId]) {
       return;
     }
 
-    // In-flight guard: prevent multiple parallel requests for the same child
     if (fetchingChildRef.current.has(childId)) {
       return;
     }
     fetchingChildRef.current.add(childId);
     setLoadingMenu(true);
+    setMenuErrorMap(prev => ({ ...prev, [childId]: '' }));
 
     try {
       let rawList = [];
       const res = await getMenusForChildApi(childId, force);
       if (res && res.status === 'success' && res.data) {
         rawList = Array.isArray(res.data) ? res.data : (res.data.menus || []);
-      }
-      // If child-scoped menus are empty, load general campus menus from API
-      if (rawList.length === 0) {
-        try {
-          const generalRes = await getMenusApi(force);
-          if (generalRes && generalRes.status === 'success' && generalRes.data) {
-            rawList = Array.isArray(generalRes.data) ? generalRes.data : (generalRes.data.menus || []);
-          }
-        } catch (gErr) {}
       }
 
       setChildMenusMap(prev => ({ ...prev, [childId]: rawList }));
@@ -546,7 +595,6 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
         const activeMenuObj = rawList.find(m => parseInt(m.id, 10) === targetMenuId) || rawList[0];
         setSelectedMonth(activeMenuObj.title || activeMenuObj.name || activeMenuObj.month || (activeMenuObj.id ? `Menu ${activeMenuObj.id}` : ''));
 
-        // Fetch detail and ordered dates in parallel in one shot
         const [detailRes, dateRes] = await Promise.allSettled([
           getMenuDetailApi(targetMenuId, childId, force),
           getOrderedDatesApi(childId, targetMenuId)
@@ -554,6 +602,15 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
 
         if (detailRes.status === 'fulfilled' && detailRes.value && (detailRes.value.data || detailRes.value.config)) {
           setApiMenus(prev => ({ ...prev, [childId]: detailRes.value.data || detailRes.value }));
+        } else if (detailRes.status === 'rejected') {
+          const info = extractErrorInfo(detailRes.reason);
+          if (info.errorCode === 'err_configGet_3' || info.status === 403) {
+            setMenuErrorMap(prev => ({
+              ...prev,
+              [childId]: info.message || 'This student is not eligible for this program menu.',
+            }));
+          }
+          setApiMenus(prev => ({ ...prev, [childId]: { config: [] } }));
         } else {
           setApiMenus(prev => ({ ...prev, [childId]: rawList }));
         }
@@ -601,8 +658,8 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
   // Selected Addons Map: `${childId}_${day}_${itemId}` -> { [instanceIdx]: [addonId, ...] }
   const [selectedAddonsMap, setSelectedAddonsMap] = useState({});
 
-  // Selected Sizes Map: `${childId}_${dayKey}_${itemId}` -> sizeId (0: Small, 1: Regular, 2: Large)
-  // Default is 1 (Regular)
+  // Selected Sizes Map: `${childId}_${dayKey}_${itemId}` -> sizeId (0: Regular, 1: Small, 2: Large)
+  // Default is 0 (Regular) per backend contract
   const [selectedSizesMap, setSelectedSizesMap] = useState({});
 
   const getActiveSize = (childId, dayKey, itemId) => {
@@ -610,7 +667,7 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
     const legacyKey = `${childId}_${itemId}`;
     if (selectedSizesMap[key] !== undefined) return selectedSizesMap[key];
     if (selectedSizesMap[legacyKey] !== undefined) return selectedSizesMap[legacyKey];
-    return 1; // Default to Regular
+    return 0; // Default to Regular
   };
 
   const handleSelectSize = (childId, dayKey, itemId, sizeId) => {
@@ -652,8 +709,21 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
     setLoading(true);
     setErrorMsg('');
     try {
-      const res = await getDashboardSummaryApi();
-      if (res && res.status === 'success' && res.data) {
+      const [resSettled, childrenSettled] = await Promise.allSettled([
+        getDashboardSummaryApi(),
+        getChildrenApi(),
+      ]);
+
+      if (childrenSettled.status === 'fulfilled' && Array.isArray(childrenSettled.value?.data)) {
+        const cMap = {};
+        childrenSettled.value.data.forEach(c => {
+          if (c && c.id !== undefined) cMap[c.id] = c;
+        });
+        setChildrenDetailsMap(cMap);
+      }
+
+      if (resSettled.status === 'fulfilled' && resSettled.value && resSettled.value.status === 'success' && resSettled.value.data) {
+        const res = resSettled.value;
         setSummary(res.data);
         if (res.data.summary) {
           const funds = parseFloat(res.data.summary.availableFunds) || 0;
@@ -661,10 +731,8 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
           if (setAvailableFunds) setAvailableFunds(funds);
           if (setAmountOwed) setAmountOwed(owed);
         }
-        // Expand first child by default if available
-        if (Array.isArray(res.data.children) && res.data.children.length > 0) {
-          setExpandedChildId(res.data.children[0].id || 0);
-        }
+        // Keep all child accordions collapsed initially
+        setExpandedChildId(null);
       } else {
         setErrorMsg('Could not load dashboard data.');
       }
@@ -712,7 +780,12 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
 
   const parent = summary?.parent || {};
   const sumData = summary?.summary || {};
-  const children = Array.isArray(summary?.children) ? summary.children : [];
+  const rawChildren = Array.isArray(summary?.children) ? summary.children : [];
+  const children = rawChildren.map(c => ({
+    ...c,
+    ...(childrenDetailsMap[c.id] || {}),
+  }));
+  const firstChildCampusId = children[0]?.campusId || children[0]?.campusInfo?.id || null;
   const firstName = parent.firstName || parent.first_name || '';
 
   // Helpers for quantity changes
@@ -987,16 +1060,124 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
   const handleOpenNotes = (child) => {
     const cid = child?.id ?? 'default';
     const currentNote = childNotes[cid] || '';
-    const note = window.prompt(`Special instructions or dietary notes for ${child?.name || 'this student'} (e.g. "No onions please"):`, currentNote);
+    const note = window.prompt(`Special instructions or dietary notes for ${child?.name || 'this student'} (max 250 characters):`, currentNote);
     if (note !== null) {
-      setChildNotes(prev => ({ ...prev, [cid]: note.trim() }));
-      if (note.trim()) {
+      const trimmed = note.trim().slice(0, 250);
+      if (note.trim().length > 250) {
+        toast.info('Notes are limited to 250 characters and have been truncated.');
+      }
+      setChildNotes(prev => ({ ...prev, [cid]: trimmed }));
+      if (trimmed) {
         toast.info(`Note saved for ${child?.name || 'student'}`);
       }
     }
   };
 
+  const executeOrderSubmit = async (orderPayload, child, { cid, studentDisplayName, totalItems, itemsToSync }) => {
+    setAddingToCartChildId(cid);
+    try {
+      const res = await createOrderApi(orderPayload);
+      if (res && (res.status === 'success' || res.orderId || res.succ_code)) {
+        const returnedOrderId = res.orderId || res.id;
+        if (addToCart && itemsToSync.length > 0) {
+          itemsToSync.forEach(it => addToCart({ ...it, orderId: returnedOrderId, id: returnedOrderId || it.id }));
+        }
+        if (refreshCart) {
+          await refreshCart();
+        }
+        fetchPlacedOrders();
+        setMenuQuantities(prev => ({
+          ...prev,
+          [cid]: {}
+        }));
+        setSelectedAddonsMap(prev => {
+          const next = { ...prev };
+          Object.keys(next).forEach(k => {
+            if (k.startsWith(`${cid}_`)) delete next[k];
+          });
+          return next;
+        });
+        setSelectedSizesMap(prev => {
+          const next = { ...prev };
+          Object.keys(next).forEach(k => {
+            if (k.startsWith(`${cid}_`)) delete next[k];
+          });
+          return next;
+        });
+        const discountNote =
+          res.discountAmt && parseFloat(res.discountAmt) > 0
+            ? ` (${res.discountName || 'Program Discount'}: -$${parseFloat(res.discountAmt).toFixed(2)})`
+            : '';
+        toast.success(`Added ${totalItems} meal${totalItems > 1 ? 's' : ''} to cart for ${studentDisplayName}!${discountNote}`);
+      } else {
+        const errMsg = res?.message || 'Could not add order to cart.';
+        toast.error(errMsg);
+      }
+    } catch (err) {
+      console.error('Order API error:', err);
+      const info = extractErrorInfo(err);
+
+      // Handle specific backend error codes
+      if (info.errorCode === 'err_grade_update_required') {
+        toast.warn('Please verify this student’s grade and classroom before ordering.');
+        setVerifyGradeChild(child);
+        return;
+      }
+
+      if (info.errorCode === 'err_allergy_ack_required') {
+        const warnings =
+          info.detail?.allergyWarnings ||
+          info.raw?.allergyWarnings ||
+          [];
+        setAllergyAckModal({
+          isOpen: true,
+          child,
+          warnings: Array.isArray(warnings) ? warnings : [String(warnings || info.message)],
+          pendingPayload: orderPayload,
+          pendingMeta: { cid, studentDisplayName, totalItems, itemsToSync },
+        });
+        return;
+      }
+
+      if (info.errorCode === 'err_mp_duplicate') {
+        toast.error(info.message || 'This semester meal plan has already been purchased for this student.');
+        return;
+      }
+
+      if (info.errorCode === 'err_orderconfig_14') {
+        const missingDates =
+          info.detail?.missingDates ||
+          info.raw?.missingDates ||
+          [];
+        setMissingDatesModal({
+          isOpen: true,
+          message: info.message || 'Please select meals for all required meal plan dates before continuing.',
+          missingDates: Array.isArray(missingDates) ? missingDates : [],
+        });
+        return;
+      }
+
+      if (info.errorCode === 'err_unpaid_not_allowed') {
+        if (orderPayload.isDraft !== 1) {
+          return executeOrderSubmit({ ...orderPayload, isDraft: 1 }, child, { cid, studentDisplayName, totalItems, itemsToSync });
+        }
+        toast.error(info.message || 'Unpaid orders are not allowed on this menu. Items must be added as a cart draft.');
+        return;
+      }
+
+      toast.error(info.message || 'Failed to add meals to cart.');
+    } finally {
+      setAddingToCartChildId(null);
+    }
+  };
+
   const handleFinishOrder = async (child) => {
+    if (child?.needsGradeUpdate) {
+      setVerifyGradeChild(child);
+      toast.warn('Please verify this student’s grade and classroom before placing an order.');
+      return;
+    }
+
     const cid = child?.id ?? 'default';
     const childSelections = menuQuantities[cid] || menuQuantities['default'] || {};
     let totalItems = 0;
@@ -1058,7 +1239,7 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
             const apiMenu = apiMenus[child?.id];
             if (Array.isArray(apiMenu.config)) {
               for (const block of apiMenu.config) {
-                const found = (block.items || []).find(i => String(i.id || i.product_id || i.productId) === String(itemId));
+                const found = (block.itemsArray || block.items || []).find(i => String(i.id || i.product_id || i.productId) === String(itemId));
                 if (found) {
                   itemDetails = formatMenuItem(found);
                   break;
@@ -1132,6 +1313,7 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
       return;
     }
     const childId = parseInt(child?.id, 10) || 940;
+    const selectedMp = selectedMealPlanMap[child?.id];
 
     const orderPayload = {
       typeId: childId,
@@ -1139,58 +1321,12 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
       type: 5,
       menuId,
       isDraft: 1,
-      notes: childNotes[cid] || '',
-      config
+      notes: (childNotes[cid] || '').slice(0, 250),
+      config,
+      ...(selectedMp ? { mp: parseInt(selectedMp, 10) } : {}),
     };
 
-    setAddingToCartChildId(cid);
-
-    try {
-      const res = await createOrderApi(orderPayload);
-      // Check for orders API response; only then save to cart in local state
-      if (res && (res.status === 'success' || res.orderId || res.succ_code)) {
-        const returnedOrderId = res.orderId || res.id;
-        if (addToCart && itemsToSync.length > 0) {
-          itemsToSync.forEach(it => addToCart({ ...it, orderId: returnedOrderId, id: returnedOrderId || it.id }));
-        }
-        if (refreshCart) {
-          await refreshCart();
-        }
-        fetchPlacedOrders();
-        setMenuQuantities(prev => ({
-          ...prev,
-          [cid]: {}
-        }));
-        setSelectedAddonsMap(prev => {
-          const next = { ...prev };
-          Object.keys(next).forEach(k => {
-            if (k.startsWith(`${cid}_`)) delete next[k];
-          });
-          return next;
-        });
-        setSelectedSizesMap(prev => {
-          const next = { ...prev };
-          Object.keys(next).forEach(k => {
-            if (k.startsWith(`${cid}_`)) delete next[k];
-          });
-          return next;
-        });
-        toast.success(`Added ${totalItems} meal${totalItems > 1 ? 's' : ''} to cart for ${studentDisplayName}!`);
-      } else {
-        const errorMsg = res?.message || 'Could not add order to cart.';
-        toast.error(errorMsg);
-      }
-    } catch (err) {
-      console.error('Order API error:', err);
-      const errMsg = err.response?.data?.message
-        || err.response?.data?.detail?.message
-        || (Array.isArray(err.response?.data?.detail) ? err.response?.data?.detail.map(d => d.msg).join(', ') : null)
-        || err.message
-        || 'Failed to add meals to cart.';
-      toast.error(errMsg);
-    } finally {
-      setAddingToCartChildId(null);
-    }
+    await executeOrderSubmit(orderPayload, child, { cid, studentDisplayName, totalItems, itemsToSync });
   };
 
   // Dynamic calculation for a child's active meal order & cart total
@@ -1332,12 +1468,15 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
       </div>
 
       {/* ── Summary Stat Chips ── */}
-      <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginBottom: 28 }}>
+      <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginBottom: 16 }}>
         <StatChip icon="lni-dollar" label="Available Funds" value={`$${parseFloat(sumData.availableFunds || 0).toFixed(2)}`} color="#006D77" bg="#E6F4F5" />
         <StatChip icon="lni-alarm" label="Amount Owed" value={`$${parseFloat(sumData.amountOwed || 0).toFixed(2)}`} color="#E54A4A" bg="#FEF2F2" />
         <StatChip icon="lni-cart" label="Cart Items" value={sumData.cartCount || 0} color="#4A90D9" bg="#EFF6FF" onClick={() => navigate('/shoppingcart')} />
         <StatChip icon="lni-users" label="Children" value={children.length} color="#9B59B6" bg="#F5F3FF" />
       </div>
+
+      {/* ── Sponsored Ads Display Banner ── */}
+      <AdsBanner campusId={firstChildCampusId} />
 
       {/* ── Children Accordion Cards List ── */}
       {children.length === 0 ? (
@@ -1378,6 +1517,19 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
                           {initials}
                         </div>
                         <div className="student-name">{fullName}</div>
+                        {child.needsGradeUpdate && (
+                          <span style={{
+                            background: '#FEF3C7',
+                            border: '1px solid #F59E0B',
+                            color: '#92400E',
+                            borderRadius: 10,
+                            padding: '2px 8px',
+                            fontSize: 10.5,
+                            fontWeight: 700,
+                          }}>
+                            Verify Grade Required
+                          </span>
+                        )}
                         <div className="meta-divider" />
                         <div className="meta-item" title={`Campus: ${campus}`}><i className="lni lni-apartment" /><span>{campus}</span></div>
                         <div className="meta-divider" />
@@ -1413,11 +1565,12 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
                               readOnly
                               style={{ width: 115, marginBottom: 3 }}
                             />
-                            <select
+                            <CustomSelect
                               className="accordion-input-pill"
+                              wrapperStyle={{ width: 155, display: 'block' }}
+                              minMenuWidth={180}
                               value={selectedMenuIdMap[childId] || childMenusMap[childId]?.[0]?.id || ''}
                               onChange={(e) => handleMenuChange(childId, e.target.value)}
-                              style={{ width: 140, display: 'block', cursor: 'pointer' }}
                               disabled={loadingMenu}
                             >
                               {childMenusMap[childId]?.length > 0 ? (
@@ -1434,7 +1587,7 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
                                   {loadingMenu ? 'Loading menus...' : 'No menus available'}
                                 </option>
                               )}
-                            </select>
+                            </CustomSelect>
                           </div>
                           <div className="accordion-meta-block">
                             <div title={`Campus: ${campus}`}><i className="lni lni-apartment" /> {campus}</div>
@@ -1466,15 +1619,16 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
                           {/* Copy Order From */}
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#64748B', whiteSpace: 'nowrap' }}>
                             <span>Copy order from</span>
-                            <select
+                            <CustomSelect
                               className="accordion-input-pill"
+                              wrapperStyle={{ width: 145 }}
+                              minMenuWidth={170}
                               value={copyFromStudentMap[childId] || ''}
                               onChange={(e) => {
                                 const val = e.target.value;
                                 setCopyFromStudentMap(prev => ({ ...prev, [childId]: val }));
                                 handleCopyOrder(childId, val);
                               }}
-                              style={{ width: 125, cursor: 'pointer' }}
                             >
                               <option value="">Select student</option>
                               {children.map((c, idx) => {
@@ -1483,7 +1637,7 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
                                   <option key={c.id || idx} value={sName}>{sName}</option>
                                 );
                               })}
-                            </select>
+                            </CustomSelect>
                           </div>
 
                           {/* Balance amount badge */}
@@ -1502,6 +1656,87 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
                           </button>
                         </div>
                       </div>
+
+                      {/* ── Grade Verification Gate (hide ordering if needsGradeUpdate === true) ── */}
+                      {child.needsGradeUpdate ? (
+                        <div style={{
+                          padding: '32px 24px',
+                          textAlign: 'center',
+                          background: '#FFFBEB',
+                          borderTop: '1px solid #FDE68A',
+                        }}>
+                          <i className="lni lni-graduation" style={{ fontSize: 38, color: '#D97706', display: 'block', marginBottom: 10 }} />
+                          <h3 style={{ fontSize: 16, fontWeight: 700, color: '#92400E', marginBottom: 6 }}>
+                            Grade &amp; Classroom Verification Required
+                          </h3>
+                          <p style={{ fontSize: 13, color: '#78350F', maxWidth: 460, margin: '0 auto 18px', lineHeight: 1.5 }}>
+                            Before ordering meals for <strong>{fullName}</strong>, please confirm their current grade and classroom for this school year.
+                          </p>
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            onClick={() => setVerifyGradeChild(child)}
+                          >
+                            Verify Grade &amp; Classroom
+                          </button>
+                        </div>
+                      ) : menuErrorMap[childId] ? (
+                        <div style={{
+                          padding: '28px 24px',
+                          textAlign: 'center',
+                          background: '#FEF2F2',
+                          borderTop: '1px solid #FECACA',
+                          color: '#991B1B',
+                          fontSize: 13.5,
+                        }}>
+                          <i className="lni lni-warning" style={{ fontSize: 28, display: 'block', marginBottom: 8 }} />
+                          <strong>Menu Unavailable:</strong> {menuErrorMap[childId]}
+                        </div>
+                      ) : (
+                      <>
+                      {/* ── Meal Plans Selector (if menu.mealPlans exists) ── */}
+                      {(() => {
+                        const rawMenuDetail = apiMenus[childId];
+                        const menuMeta = rawMenuDetail?.menu || rawMenuDetail || {};
+                        const mealPlans = Array.isArray(menuMeta.mealPlans) ? menuMeta.mealPlans : [];
+                        if (mealPlans.length === 0) return null;
+                        return (
+                          <div style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 12,
+                            flexWrap: 'wrap',
+                            padding: '10px 20px',
+                            background: '#F0FDFA',
+                            borderBottom: '1px solid #CCFBF1',
+                            fontSize: 12.5,
+                          }}>
+                            <span style={{ fontWeight: 700, color: '#006D77' }}>
+                              <i className="lni lni-layers" style={{ marginRight: 5 }} />
+                              Meal Plan Option:
+                            </span>
+                            <CustomSelect
+                              className="accordion-input-pill"
+                              wrapperStyle={{ width: 230 }}
+                              minMenuWidth={240}
+                              value={selectedMealPlanMap[childId] || ''}
+                              onChange={e => setSelectedMealPlanMap(prev => ({ ...prev, [childId]: e.target.value }))}
+                            >
+                              <option value="">À La Carte (Pay Per Meal)</option>
+                              {mealPlans.map(mp => (
+                                <option key={mp.id} value={mp.id}>
+                                  {mp.name} — ${parseFloat(mp.price || 0).toFixed(2)}
+                                </option>
+                              ))}
+                            </CustomSelect>
+                            {menuMeta.mandatoryDays > 0 && (
+                              <span style={{ fontSize: 11.5, color: '#0F766E' }}>
+                                (Requires {menuMeta.mandatoryDays} day{menuMeta.mandatoryDays > 1 ? 's' : ''})
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       {/* ── View 1: Week View Carousel ── */}
                       {menuViewType === 'Week' ? (() => {
@@ -1671,6 +1906,34 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
                                                               {item.isVegan && <span className="tag-dot vn-green" title="Vegan">Vn</span>}
                                                               {item.isGlutenFree && <span className="tag-dot g-gold" title="Gluten Free">G</span>}
                                                               {item.isAllergen && <span className="tag-dot a-red" title="Allergens">A</span>}
+                                                              {(() => {
+                                                                const rawMeta = apiMenus[childId]?.menu || apiMenus[childId] || {};
+                                                                const showNutr = (rawMeta.nutritionEnabled || tenantConfig?.nutritionEnabled) && item.nutrition;
+                                                                if (!showNutr) return null;
+                                                                return (
+                                                                  <button
+                                                                    type="button"
+                                                                    onClick={(e) => {
+                                                                      e.stopPropagation();
+                                                                      setNutritionModalItem(item);
+                                                                    }}
+                                                                    title="View Nutrition Facts"
+                                                                    style={{
+                                                                      background: '#E6F4F5',
+                                                                      border: '1px solid #99F6E4',
+                                                                      color: '#006D77',
+                                                                      borderRadius: 4,
+                                                                      padding: '1px 6px',
+                                                                      fontSize: 10,
+                                                                      fontWeight: 700,
+                                                                      cursor: 'pointer',
+                                                                      marginLeft: 4,
+                                                                    }}
+                                                                  >
+                                                                    Nutrition
+                                                                  </button>
+                                                                );
+                                                              })()}
                                                             </div>
                                                           </div>
                                                         </div>
@@ -1919,9 +2182,11 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
                           <div className="dietary-legend-item"><span className="tag-dot v-green">V</span> Vegetarian</div>
                           <div className="dietary-legend-item"><span className="tag-dot g-gold">G</span> Gluten free</div>
                           <div className="dietary-legend-item"><span className="tag-dot a-red">A</span> Allergens</div>
-                          <button className="btn-add-notes" onClick={() => handleOpenNotes(child)}>
-                            {childNotes[child?.id ?? 'default'] ? 'EDIT NOTES ✎' : 'ADD NOTES'}
-                          </button>
+                          {tenantConfig?.menuNotes !== 0 && tenantConfig?.menuNotes !== false && (
+                            <button className="btn-add-notes" onClick={() => handleOpenNotes(child)}>
+                              {childNotes[child?.id ?? 'default'] ? 'EDIT NOTES ✎' : 'ADD NOTES'}
+                            </button>
+                          )}
                         </div>
 
                         <div className="accordion-footer-actions">
@@ -1940,6 +2205,8 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
                           </button>
                         </div>
                       </div>
+                      </>
+                      )}
                     </div>
                   )}
                 </React.Fragment>
@@ -1981,7 +2248,130 @@ const Dashboard = ({ cartItems = [], setAvailableFunds, setAmountOwed, addToCart
         isOpen={isCreateChildOpen}
         onClose={() => setIsCreateChildOpen(false)}
         onSave={handleCreateChildSave}
+        tenantConfig={tenantConfig}
       />
+
+      {/* ── Verify Grade Modal ── */}
+      <VerifyGradeModal
+        isOpen={Boolean(verifyGradeChild)}
+        child={verifyGradeChild}
+        onClose={() => setVerifyGradeChild(null)}
+        onVerified={() => fetchDashboard()}
+      />
+
+      {/* ── Nutrition Facts Modal ── */}
+      <NutritionModal
+        isOpen={Boolean(nutritionModalItem)}
+        item={nutritionModalItem}
+        onClose={() => setNutritionModalItem(null)}
+      />
+
+      {/* ── Allergy Acknowledgement Modal (400 err_allergy_ack_required) ── */}
+      {allergyAckModal.isOpen && (
+        <div className="modal-overlay" onClick={() => setAllergyAckModal({ isOpen: false, child: null, warnings: [], pendingPayload: null, pendingMeta: null })} style={{ zIndex: 1260 }}>
+          <div className="modal-box" onClick={e => e.stopPropagation()} style={{ maxWidth: 480 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+              <div style={{ width: 44, height: 44, borderRadius: '50%', background: '#FEE2E2', color: '#DC2626', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 22, flexShrink: 0 }}>
+                <i className="lni lni-warning" />
+              </div>
+              <div>
+                <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700, color: '#991B1B' }}>
+                  Allergy Warning Confirmation
+                </h3>
+                <span style={{ fontSize: 12.5, color: '#64748B' }}>
+                  Selected items match allergens on file for this student
+                </span>
+              </div>
+            </div>
+
+            <div style={{
+              background: '#FEF2F2',
+              border: '1px solid #FECACA',
+              borderRadius: 8,
+              padding: 12,
+              marginBottom: 16,
+              maxHeight: 200,
+              overflowY: 'auto',
+            }}>
+              {(allergyAckModal.warnings || []).map((w, idx) => (
+                <div key={idx} style={{ fontSize: 13, color: '#991B1B', padding: '4px 0', borderBottom: idx < allergyAckModal.warnings.length - 1 ? '1px solid #FECACA' : 'none' }}>
+                  {typeof w === 'string'
+                    ? w
+                    : `${w.itemName || w.item || 'Meal Item'}${w.date || w.orderDate ? ` (${w.date || w.orderDate})` : ''}: ${Array.isArray(w.allergens) ? w.allergens.join(', ') : (w.allergen || w.message || 'Allergen match')}`}
+                </div>
+              ))}
+            </div>
+
+            <p style={{ fontSize: 12.5, color: '#475569', marginBottom: 18, lineHeight: 1.5 }}>
+              By clicking &quot;Acknowledge &amp; Add to Cart&quot;, you acknowledge the allergen warning(s) above and confirm you want to order these items.
+            </p>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+              <button
+                type="button"
+                className="btn-cancel"
+                onClick={() => setAllergyAckModal({ isOpen: false, child: null, warnings: [], pendingPayload: null, pendingMeta: null })}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ background: '#DC2626', borderColor: '#DC2626' }}
+                onClick={() => {
+                  const { pendingPayload, child, pendingMeta } = allergyAckModal;
+                  setAllergyAckModal({ isOpen: false, child: null, warnings: [], pendingPayload: null, pendingMeta: null });
+                  if (pendingPayload && pendingMeta) {
+                    executeOrderSubmit({ ...pendingPayload, allergyAcknowledged: true }, child, pendingMeta);
+                  }
+                }}
+              >
+                Acknowledge &amp; Add to Cart
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Missing Meal Plan Dates Modal (400 err_orderconfig_14) ── */}
+      {missingDatesModal.isOpen && (
+        <div className="modal-overlay" onClick={() => setMissingDatesModal({ isOpen: false, message: '', missingDates: [] })} style={{ zIndex: 1260 }}>
+          <div className="modal-box" onClick={e => e.stopPropagation()} style={{ maxWidth: 460 }}>
+            <h3 style={{ margin: '0 0 8px', fontSize: 17, fontWeight: 700, color: '#D97706' }}>
+              Missing Required Meal Plan Dates
+            </h3>
+            <p style={{ fontSize: 13.5, color: '#475569', marginBottom: 14, lineHeight: 1.5 }}>
+              {missingDatesModal.message}
+            </p>
+            {missingDatesModal.missingDates.length > 0 && (
+              <div style={{
+                background: '#FFFBEB',
+                border: '1px solid #FCD34D',
+                borderRadius: 8,
+                padding: 12,
+                marginBottom: 18,
+                maxHeight: 180,
+                overflowY: 'auto',
+                fontSize: 13,
+                color: '#92400E',
+              }}>
+                {missingDatesModal.missingDates.map((d, idx) => (
+                  <div key={idx} style={{ padding: '3px 0' }}>• {String(d)}</div>
+                ))}
+              </div>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => setMissingDatesModal({ isOpen: false, message: '', missingDates: [] })}
+              >
+                Got It
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 };

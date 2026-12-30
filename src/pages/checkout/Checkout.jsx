@@ -7,16 +7,35 @@ import {
   validateOrdersApi,
   checkoutApi,
   getChildrenApi,
-  topupCreditApi,
   deleteCartItemApi,
   getPaymentGatewaysApi,
   getCreditBalanceApi,
   getSavedCardsApi,
 } from '../../services/api';
+import {
+  validateCardInput,
+  detectCardBrand,
+  formatAcceptedCardTypes,
+  extractErrorInfo,
+  getStoredTenant,
+  isMasterLoginSession,
+} from '../../utils/validation';
 import { ShimmerCart } from '../../components/Shimmer';
+import TopUpModal from '../../components/TopUpModal';
+import CustomSelect from '../../components/CustomSelect';
 import { exportInvoice } from '../../utils/invoiceGenerator';
 
-const Checkout = ({ availableFunds = 0, setAvailableFunds, setAmountOwed, refreshCart, refreshUserData }) => {
+const Checkout = ({
+  availableFunds = 0,
+  setAvailableFunds,
+  setAmountOwed,
+  refreshCart,
+  refreshUserData,
+  isMasterLogin: propIsMasterLogin,
+  tenantConfig: propTenantConfig,
+}) => {
+  const isMasterLogin = propIsMasterLogin ?? isMasterLoginSession();
+  const tenantConfig = propTenantConfig || getStoredTenant();
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -262,6 +281,7 @@ const Checkout = ({ availableFunds = 0, setAvailableFunds, setAmountOwed, refres
           coFeeType,
           coFee,
           supportsSavedCards: Boolean(gw.supportsSavedCards),
+          acceptedCardTypes: Array.isArray(gw.acceptedCardTypes) ? gw.acceptedCardTypes : null,
           raw: gw,
         };
       });
@@ -626,13 +646,21 @@ const Checkout = ({ availableFunds = 0, setAvailableFunds, setAmountOwed, refres
     ? parseFloat(summary.schoolFees ?? 0)
     : orders.reduce((acc, o) => acc + (parseFloat(o.schoolFees) || 0), 0);
 
+  const sfFee = summary
+    ? parseFloat(summary.sfFee ?? 0)
+    : 0.00;
+
+  const lateFees = summary
+    ? parseFloat(summary.lateFees ?? 0)
+    : orders.reduce((acc, o) => acc + (parseFloat(o.lateFees) || 0), 0);
+
   const convenienceFee = summary
     ? parseFloat(summary.convenienceFee ?? 0)
     : 0.00;
 
   const totalAmount = summary
-    ? parseFloat(summary.total ?? (dueAmount + salesTax + schoolFees + convenienceFee))
-    : (dueAmount + salesTax + schoolFees + convenienceFee);
+    ? parseFloat(summary.total ?? (dueAmount + salesTax + schoolFees + sfFee + lateFees + convenienceFee))
+    : (dueAmount + salesTax + schoolFees + sfFee + lateFees + convenienceFee);
 
   const avlCredits = summary?.availableCredits !== undefined
     ? parseFloat(summary.availableCredits)
@@ -647,6 +675,17 @@ const Checkout = ({ availableFunds = 0, setAvailableFunds, setAmountOwed, refres
     : Math.max(0, totalAmount - appliedCredits);
 
   const deficit = Math.max(0, totalAmount - avlCredits);
+
+  // Check if campus allows parent add credit
+  const allowParentAddCredit =
+    !isMasterLogin &&
+    (childrenList.length === 0 ||
+      childrenList.some(
+        (c) => c?.campusInfo?.allowParentAddCredit === undefined || Number(c.campusInfo.allowParentAddCredit) === 1
+      ));
+  const primaryCampusId = childrenList[0]?.campusId || childrenList[0]?.campusInfo?.id || null;
+  const activeCardBrand = detectCardBrand(cardDetails.cardNumber);
+  const isAmexCard = activeCardBrand.key === 'amex';
 
   /* ── Proceed with Checkout ── */
   const handleProceed = async () => {
@@ -677,9 +716,13 @@ const Checkout = ({ availableFunds = 0, setAvailableFunds, setAmountOwed, refres
       // Case 1: Wallet credits chosen
       if (isWalletChoice) {
         if (amountToPay > 0 || avlCredits < totalAmount) {
-          toast.warn(`Insufficient wallet credits. Please add funds to cover $${amountToPay.toFixed(2)}.`);
-          setShowTopupModal(true);
-          setTopupAmount(amountToPay.toFixed(2));
+          if (allowParentAddCredit) {
+            toast.warn(`Insufficient wallet credits. Please add funds to cover $${amountToPay.toFixed(2)}.`);
+            setShowTopupModal(true);
+            setTopupAmount(amountToPay.toFixed(2));
+          } else {
+            toast.warn('Insufficient wallet credits. Please select a credit/debit card payment method.');
+          }
           setPaying(false);
           return;
         }
@@ -715,7 +758,6 @@ const Checkout = ({ availableFunds = 0, setAvailableFunds, setAmountOwed, refres
 
       // Case 2: Card gateway chosen (Authorize.Net, CardConnect, Clover, etc.)
       if (isCardChoice) {
-        // If credits cover 100% and user checked apply credits
         if (useCreditsForCard && amountToPay <= 0) {
           toast.info('Your order is 100% covered by credits. Please select "Use Available Credit" to checkout with credits, or uncheck "Apply Available Wallet Credits" to pay with card.');
           setPaying(false);
@@ -734,50 +776,24 @@ const Checkout = ({ availableFunds = 0, setAvailableFunds, setAmountOwed, refres
             useCredits: Boolean(useCreditsForCard),
           };
         } else {
-          // Validate new card input fields
-          const cleanName = (cardDetails.nameOnCard || '').trim();
-          if (!cleanName) {
-            toast.warn('Please enter the cardholder name.');
+          // Strict card validation: expiry not in past, Amex 15+4, others 3-digit CVV, acceptedCardTypes
+          const cardCheck = validateCardInput({
+            cardNumber: cardDetails.cardNumber,
+            expMonth: cardDetails.expMonth,
+            expYear: cardDetails.expYear,
+            cvv: cardDetails.cvv,
+            nameOnCard: cardDetails.nameOnCard,
+            billingZip: cardDetails.billingZip,
+            acceptedCardTypes: selectedGateway?.acceptedCardTypes,
+            requireName: true,
+            requireZip: true,
+          });
+
+          if (!cardCheck.valid) {
+            toast.warn(cardCheck.message);
             setPaying(false);
             return;
           }
-
-          const cleanCard = (cardDetails.cardNumber || '').replace(/\D/g, '');
-          if (!cleanCard || cleanCard.length < 13 || cleanCard.length > 19) {
-            toast.warn('Please enter a valid card number (13-19 digits).');
-            setPaying(false);
-            return;
-          }
-
-          const cleanMonth = (cardDetails.expMonth || '').trim();
-          if (!cleanMonth || isNaN(parseInt(cleanMonth, 10)) || parseInt(cleanMonth, 10) < 1 || parseInt(cleanMonth, 10) > 12) {
-            toast.warn('Please select a valid expiration month (01-12).');
-            setPaying(false);
-            return;
-          }
-
-          const cleanYear = (cardDetails.expYear || '').trim();
-          if (!cleanYear || cleanYear.length < 2) {
-            toast.warn('Please select a valid expiration year.');
-            setPaying(false);
-            return;
-          }
-
-          const cleanCvv = (cardDetails.cvv || '').trim();
-          if (!cleanCvv || cleanCvv.length < 3 || cleanCvv.length > 4) {
-            toast.warn('Please enter a valid CVV (3 or 4 digits).');
-            setPaying(false);
-            return;
-          }
-
-          const cleanZip = (cardDetails.billingZip || '').trim();
-          if (!cleanZip) {
-            toast.warn('Please enter your billing ZIP code.');
-            setPaying(false);
-            return;
-          }
-
-          const formattedYear = cleanYear.length === 2 ? `20${cleanYear}` : cleanYear;
 
           cardPayload = {
             orderIds: activeOrderIds,
@@ -785,14 +801,14 @@ const Checkout = ({ availableFunds = 0, setAvailableFunds, setAmountOwed, refres
             gateway: selectedGateway.id,
             useCredits: Boolean(useCreditsForCard),
             card: {
-              cardNumber: cleanCard,
-              expMonth: cleanMonth.padStart(2, '0'),
-              expYear: formattedYear,
-              cvv: cleanCvv,
-              nameOnCard: cleanName,
-              billingZip: cleanZip,
+              cardNumber: cardCheck.cleanCard,
+              expMonth: cardCheck.expMonth,
+              expYear: cardCheck.expYear,
+              cvv: cardCheck.cvv,
+              nameOnCard: cardDetails.nameOnCard.trim(),
+              billingZip: cardDetails.billingZip.trim(),
             },
-            saveCard: Boolean(saveCard),
+            saveCard: !isMasterLogin && Boolean(saveCard),
           };
         }
 
@@ -870,40 +886,14 @@ const Checkout = ({ availableFunds = 0, setAvailableFunds, setAmountOwed, refres
       }
     } catch (err) {
       console.error('Checkout error:', err);
-      const errMsg = err.response?.data?.message || err.response?.data?.detail?.message || 'Payment processing failed. Please try again.';
-      toast.error(errMsg);
+      const info = extractErrorInfo(err);
+      if (info.errorCode === 'err_master_restricted') {
+        toast.error('This payment action is restricted during Admin / Master Login sessions.');
+      } else {
+        toast.error(info.message || 'Payment processing failed. Please try again.');
+      }
     } finally {
       setPaying(false);
-    }
-  };
-
-  /* ── Quick Top-up Handler ── */
-  const handleTopupSubmit = async (e) => {
-    e.preventDefault();
-    const amt = parseFloat(topupAmount);
-    if (isNaN(amt) || amt <= 0) return toast.warn('Enter a valid amount.');
-
-    setTopupLoading(true);
-    try {
-      const res = await topupCreditApi({ amount: amt, isDraft: 0 });
-      if (res && (res.status === 'success' || res.newBalance !== undefined)) {
-        toast.success(`Successfully added $${amt.toFixed(2)} to your wallet!`);
-        setShowTopupModal(false);
-        setTopupAmount('');
-        if (refreshUserData) refreshUserData();
-        if (setAvailableFunds && res.newBalance !== undefined) {
-          setAvailableFunds(parseFloat(res.newBalance));
-        }
-        setLocalCredits(parseFloat(res.newBalance || (avlCredits + amt)));
-        await loadCartOrders();
-        await fetchGatewaysAndCredits();
-      } else {
-        toast.error(res?.message || 'Could not complete top up.');
-      }
-    } catch (err) {
-      toast.error(err.response?.data?.message || 'Failed to top up wallet.');
-    } finally {
-      setTopupLoading(false);
     }
   };
 
@@ -1133,18 +1123,37 @@ const Checkout = ({ availableFunds = 0, setAvailableFunds, setAmountOwed, refres
                 </div>
               </div>
             </div>
-            <button
-              type="button"
-              className="checkout-credits-add-btn"
-              onClick={() => {
-                setShowTopupModal(true);
-                setTopupAmount(deficit > 0 ? deficit.toFixed(2) : '20.00');
-              }}
-              title="Add funds to wallet"
-            >
-              <i className="lni lni-plus" /> Add Funds
-            </button>
+            {allowParentAddCredit && (
+              <button
+                type="button"
+                className="checkout-credits-add-btn"
+                onClick={() => {
+                  setShowTopupModal(true);
+                  setTopupAmount(deficit > 0 ? deficit.toFixed(2) : '20.00');
+                }}
+                title="Add funds to wallet"
+              >
+                <i className="lni lni-plus" /> Add Funds
+              </button>
+            )}
           </div>
+
+          {/* Sanitized Tenant Payment Info (if configured) */}
+          {tenantConfig?.payinfo && (
+            <div style={{
+              background: '#F8FAFC',
+              border: '1px solid #E2E8F0',
+              borderRadius: 8,
+              padding: '10px 12px',
+              marginBottom: 16,
+              fontSize: 12,
+              color: '#475569',
+              lineHeight: 1.5,
+              whiteSpace: 'pre-wrap',
+            }}>
+              {tenantConfig.payinfo}
+            </div>
+          )}
 
           {/* Section 1: Choose a Payment Method */}
           <div className="checkout-section-title">
@@ -1230,16 +1239,18 @@ const Checkout = ({ availableFunds = 0, setAvailableFunds, setAmountOwed, refres
                   Available balance (${avlCredits.toFixed(2)}) is less than total due (${totalAmount.toFixed(2)}).
                 </p>
               </div>
-              <button
-                type="button"
-                className="checkout-quick-topup-btn"
-                onClick={() => {
-                  setShowTopupModal(true);
-                  setTopupAmount(deficit.toFixed(2));
-                }}
-              >
-                Top Up ${deficit.toFixed(2)}
-              </button>
+              {allowParentAddCredit && (
+                <button
+                  type="button"
+                  className="checkout-quick-topup-btn"
+                  onClick={() => {
+                    setShowTopupModal(true);
+                    setTopupAmount(deficit.toFixed(2));
+                  }}
+                >
+                  Top Up ${deficit.toFixed(2)}
+                </button>
+              )}
             </div>
           )}
 
@@ -1357,42 +1368,42 @@ const Checkout = ({ availableFunds = 0, setAvailableFunds, setAmountOwed, refres
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1.2fr', gap: 8, marginBottom: 10 }}>
                     <div>
                       <label className="checkout-card-label">Month</label>
-                      <select
+                      <CustomSelect
                         value={cardDetails.expMonth}
                         onChange={e => setCardDetails(prev => ({ ...prev, expMonth: e.target.value }))}
                         className="checkout-card-input"
-                        style={{ padding: '7px 8px' }}
+                        minMenuWidth={84}
                       >
                         <option value="">MM</option>
                         {['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12'].map(m => (
                           <option key={m} value={m}>{m}</option>
                         ))}
-                      </select>
+                      </CustomSelect>
                     </div>
 
                     <div>
                       <label className="checkout-card-label">Year</label>
-                      <select
+                      <CustomSelect
                         value={cardDetails.expYear}
                         onChange={e => setCardDetails(prev => ({ ...prev, expYear: e.target.value }))}
                         className="checkout-card-input"
-                        style={{ padding: '7px 8px' }}
+                        minMenuWidth={92}
                       >
                         <option value="">YYYY</option>
                         {Array.from({ length: 12 }, (_, i) => String(new Date().getFullYear() + i)).map(y => (
                           <option key={y} value={y}>{y}</option>
                         ))}
-                      </select>
+                      </CustomSelect>
                     </div>
 
                     <div>
-                      <label className="checkout-card-label">CVV</label>
+                      <label className="checkout-card-label">{isAmexCard ? 'CVV (4)' : 'CVV (3)'}</label>
                       <input
                         type="password"
-                        maxLength="4"
-                        placeholder="123"
+                        maxLength={isAmexCard ? 4 : 3}
+                        placeholder={isAmexCard ? '1234' : '123'}
                         value={cardDetails.cvv}
-                        onChange={e => setCardDetails(prev => ({ ...prev, cvv: e.target.value.replace(/\D/g, '').slice(0, 4) }))}
+                        onChange={e => setCardDetails(prev => ({ ...prev, cvv: e.target.value.replace(/\D/g, '').slice(0, isAmexCard ? 4 : 3) }))}
                         className="checkout-card-input"
                       />
                     </div>
@@ -1410,15 +1421,23 @@ const Checkout = ({ availableFunds = 0, setAvailableFunds, setAmountOwed, refres
                     </div>
                   </div>
 
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, color: '#475569', marginTop: 8, cursor: 'pointer', userSelect: 'none' }}>
-                    <input
-                      type="checkbox"
-                      checked={saveCard}
-                      onChange={e => setSaveCard(e.target.checked)}
-                      style={{ accentColor: '#006D77' }}
-                    />
-                    <span>Save card for future faster checkout</span>
-                  </label>
+                  {selectedGateway?.acceptedCardTypes && selectedGateway.acceptedCardTypes.length > 0 && (
+                    <div style={{ fontSize: 11.5, color: '#64748B', marginBottom: 6 }}>
+                      Accepted cards: <strong>{formatAcceptedCardTypes(selectedGateway.acceptedCardTypes)}</strong>
+                    </div>
+                  )}
+
+                  {!isMasterLogin && (
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, color: '#475569', marginTop: 8, cursor: 'pointer', userSelect: 'none' }}>
+                      <input
+                        type="checkbox"
+                        checked={saveCard}
+                        onChange={e => setSaveCard(e.target.checked)}
+                        style={{ accentColor: '#006D77' }}
+                      />
+                      <span>Save card for future faster checkout</span>
+                    </label>
+                  )}
                 </>
               )}
             </div>
@@ -1445,6 +1464,20 @@ const Checkout = ({ availableFunds = 0, setAvailableFunds, setAmountOwed, refres
               <div className="checkout-transaction-row plain">
                 <span>School Fees</span>
                 <span>${schoolFees.toFixed(2)}</span>
+              </div>
+            )}
+
+            {sfFee > 0 && (
+              <div className="checkout-transaction-row shaded">
+                <span>Service Fee</span>
+                <span>${sfFee.toFixed(2)}</span>
+              </div>
+            )}
+
+            {lateFees > 0 && (
+              <div className="checkout-transaction-row plain">
+                <span>Late Fees</span>
+                <span>${lateFees.toFixed(2)}</span>
               </div>
             )}
 
@@ -1499,79 +1532,23 @@ const Checkout = ({ availableFunds = 0, setAvailableFunds, setAmountOwed, refres
         </div>
       </div>
 
-      {/* ── Quick Top Up Modal ── */}
-      {showTopupModal && (
-        <div className="modal-overlay" onClick={() => setShowTopupModal(false)}>
-          <div className="modal-box" onClick={e => e.stopPropagation()} style={{ maxWidth: 440 }}>
-            <h2 style={{ fontSize: 18, fontWeight: 700, color: '#006D77', marginBottom: 6 }}>
-              Top Up Wallet Credits
-            </h2>
-            <p style={{ color: '#636363', fontSize: 13, marginBottom: 20 }}>
-              Add funds directly to your parent account to complete your meal purchases instantly.
-            </p>
-
-            <form onSubmit={handleTopupSubmit}>
-              <div className="form-group" style={{ marginBottom: 16 }}>
-                <label style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
-                  Amount ($)
-                </label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="1"
-                  className="form-control"
-                  placeholder="0.00"
-                  value={topupAmount}
-                  onChange={e => setTopupAmount(e.target.value)}
-                  required
-                  style={{ width: '100%', padding: '10px 14px', fontSize: 16 }}
-                />
-              </div>
-
-              <div style={{ display: 'flex', gap: 8, marginBottom: 24, flexWrap: 'wrap' }}>
-                {deficit > 0 && (
-                  <button
-                    type="button"
-                    className="btn-cancel"
-                    style={{ fontSize: 12, padding: '4px 10px', borderColor: '#006D77', color: '#006D77', fontWeight: 600 }}
-                    onClick={() => setTopupAmount(deficit.toFixed(2))}
-                  >
-                    Exact Needed (${deficit.toFixed(2)})
-                  </button>
-                )}
-                {[25, 50, 100].map(v => (
-                  <button
-                    key={v}
-                    type="button"
-                    className="btn-cancel"
-                    style={{ fontSize: 12, padding: '4px 12px' }}
-                    onClick={() => setTopupAmount(v.toFixed(2))}
-                  >
-                    +${v}
-                  </button>
-                ))}
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-                <button
-                  type="button"
-                  className="btn-cancel"
-                  onClick={() => setShowTopupModal(false)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="btn-primary"
-                  disabled={topupLoading}
-                >
-                  {topupLoading ? 'Adding...' : 'Add Funds'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      {/* ── Real Card / Saved-Card Top Up Modal (POST /api/v1/payments/topup) ── */}
+      <TopUpModal
+        isOpen={showTopupModal}
+        onClose={() => setShowTopupModal(false)}
+        initialAmount={topupAmount}
+        deficit={deficit}
+        campusId={primaryCampusId}
+        isMasterLogin={isMasterLogin}
+        onSuccess={async (res, amt) => {
+          if (refreshUserData) refreshUserData();
+          const updatedBal = res?.newBalance !== undefined ? parseFloat(res.newBalance) : (avlCredits + amt);
+          if (setAvailableFunds) setAvailableFunds(updatedBal);
+          setLocalCredits(updatedBal);
+          await loadCartOrders();
+          await fetchGatewaysAndCredits();
+        }}
+      />
 
       {/* ── Success Receipt Modal ── */}
       {showSuccess && (

@@ -19,6 +19,7 @@ import {
   getChildrenApi
 } from '../../services/api';
 import { ShimmerCartTable } from '../../components/Shimmer';
+import CustomSelect from '../../components/CustomSelect';
 import './ShoppingCart.css';
 
 const ShoppingCart = ({
@@ -451,8 +452,10 @@ const ShoppingCart = ({
 
           <div className="cart-toolbar-pagination">
             <div className="cart-pagesize-wrapper">
-              <select
+              <CustomSelect
                 className="cart-pagesize-select"
+                wrapperStyle={{ width: 'auto' }}
+                minMenuWidth={72}
                 value={pageSize}
                 onChange={e => { setPageSize(Number(e.target.value)); setCurrentPage(1); }}
               >
@@ -460,8 +463,7 @@ const ShoppingCart = ({
                 <option value={10}>10</option>
                 <option value={20}>20</option>
                 <option value={50}>50</option>
-              </select>
-              <FiChevronDown className="cart-pagesize-chevron" />
+              </CustomSelect>
             </div>
 
             <div className="cart-pagination-bar">

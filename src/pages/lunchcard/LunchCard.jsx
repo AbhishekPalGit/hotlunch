@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { toast } from 'react-toastify';
+import CustomSelect from '../../components/CustomSelect';
 import { getLunchCardApi, getChildrenApi, getMenusApi, getMenusForChildApi } from '../../services/api';
 import { ShimmerLunchCards } from '../../components/Shimmer';
 
@@ -219,7 +220,7 @@ const LunchCard = () => {
             {/* Student Dropdown */}
             <div className="lunch-filter-group">
               <label className="lunch-filter-label">Student</label>
-              <select
+              <CustomSelect
                 className="lunch-filter-control"
                 value={selectedChild}
                 onChange={(e) => setSelectedChild(e.target.value)}
@@ -230,7 +231,7 @@ const LunchCard = () => {
                     {c.name} ({c.sid})
                   </option>
                 ))}
-              </select>
+              </CustomSelect>
             </div>
 
             {/* Menu Dropdown */}
@@ -239,7 +240,7 @@ const LunchCard = () => {
                 <span>Menu</span>
                 {loadingMenus && <span style={{ fontSize: 11, color: '#006D77' }}>Loading...</span>}
               </label>
-              <select
+              <CustomSelect
                 className="lunch-filter-control"
                 value={selectedMenu}
                 onChange={handleMenuChange}
@@ -256,13 +257,13 @@ const LunchCard = () => {
                     </option>
                   ))
                 )}
-              </select>
+              </CustomSelect>
             </div>
 
             {/* Interval Type Dropdown */}
             <div className="lunch-filter-group">
               <label className="lunch-filter-label">Interval Type</label>
-              <select
+              <CustomSelect
                 className="lunch-filter-control"
                 value={intervalType}
                 onChange={(e) => setIntervalType(e.target.value)}
@@ -271,7 +272,7 @@ const LunchCard = () => {
                 <option value="Monthly">Monthly</option>
                 <option value="Daily">Daily</option>
                 <option value="Custom">Custom</option>
-              </select>
+              </CustomSelect>
             </div>
 
             {/* From Date */}

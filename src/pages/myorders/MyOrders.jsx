@@ -2,8 +2,10 @@ import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { toast } from 'react-toastify';
 import { getOrdersApi, cancelOrderApi, getOrderDetailsApi } from '../../services/api';
+import { extractErrorInfo } from '../../utils/validation';
 import { downloadInvoicePdf } from '../../utils/invoiceGenerator';
 import { ShimmerTable } from '../../components/Shimmer';
+import CustomSelect from '../../components/CustomSelect';
 import Invoice from './Invoice';
 
 const MyOrders = () => {
@@ -66,13 +68,24 @@ const MyOrders = () => {
     try {
       const res = await cancelOrderApi(rawId);
       if (res && res.status === 'success') {
-        toast.success('Order cancelled successfully');
+        const coFeeRefund = parseFloat(res.returnCoFee ?? res.data?.returnCoFee ?? 0);
+        const refundNote = coFeeRefund > 0
+          ? ` (including $${coFeeRefund.toFixed(2)} convenience fee refunded to wallet)`
+          : '';
+        toast.success(`Order cancelled successfully${refundNote}`);
         fetchOrders();
       } else {
         toast.error(res?.message || 'Failed to cancel order');
       }
     } catch (err) {
-      toast.error(err.response?.data?.message || 'Error cancelling order');
+      const info = extractErrorInfo(err);
+      if (info.errorCode === 'err_cancel_past_date') {
+        toast.error(info.message || 'Orders for past or already-served meal dates cannot be cancelled.');
+      } else if (info.errorCode === 'err_cancel_deadline') {
+        toast.error(info.message || 'The cancellation deadline for this order has already passed.');
+      } else {
+        toast.error(info.message || 'Error cancelling order');
+      }
     }
   };
 
@@ -165,13 +178,17 @@ const MyOrders = () => {
         <input placeholder="Student" value={studentFilter} onChange={e => { setStudentFilter(e.target.value); setPage(1); }} />
         <input placeholder="Menu" value={menuFilter} onChange={e => { setMenuFilter(e.target.value); setPage(1); }} />
         <input placeholder="Campus" value={campusFilter} onChange={e => { setCampusFilter(e.target.value); setPage(1); }} />
-        <select value={statusFilter} onChange={e => { setStatusFilter(e.target.value); setPage(1); }}>
-          <option>All Statuses</option>
-          <option>PAID</option>
-          <option>UNPAID</option>
-          <option>CANCELLED</option>
-          <option>DELETED</option>
-        </select>
+        <CustomSelect
+          className="filter-bar-select"
+          value={statusFilter}
+          onChange={e => { setStatusFilter(e.target.value); setPage(1); }}
+        >
+          <option value="All Statuses">All Statuses</option>
+          <option value="PAID">PAID</option>
+          <option value="UNPAID">UNPAID</option>
+          <option value="CANCELLED">CANCELLED</option>
+          <option value="DELETED">DELETED</option>
+        </CustomSelect>
       </div>
 
       {/* Table */}

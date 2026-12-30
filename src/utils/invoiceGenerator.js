@@ -152,8 +152,12 @@ export function generateInvoiceHtml(inputData) {
   const tax = parseFloat(financialBreakdown.salesTax ?? orderObj.salesTax ?? 0);
   const schoolFees = parseFloat(financialBreakdown.schoolFees ?? orderObj.schoolFees ?? 0);
   const lateFees = parseFloat(financialBreakdown.lateFees ?? orderObj.lateFees ?? 0);
+  const sfFee = parseFloat(financialBreakdown.sfFee ?? orderObj.sfFee ?? 0);
+  const coFee = parseFloat(financialBreakdown.coFee ?? orderObj.coFee ?? 0);
   const credits = parseFloat(financialBreakdown.creditsApplied ?? orderObj.creditsApplied ?? orderObj.creditUsed ?? 0);
-  const grandTotal = parseFloat(financialBreakdown.grandTotal ?? orderObj.grandTotal ?? (subtotal + tax + schoolFees + lateFees - credits));
+  const grandTotal = parseFloat(financialBreakdown.grandTotal ?? orderObj.grandTotal ?? (subtotal + tax + schoolFees + lateFees + sfFee + coFee));
+  const amountPaid = financialBreakdown.amountPaid !== undefined ? parseFloat(financialBreakdown.amountPaid) : null;
+  const balanceDue = financialBreakdown.balanceDue !== undefined ? parseFloat(financialBreakdown.balanceDue) : null;
 
   // Build items rows HTML
   const itemsHtml = dateSections.map(ds => {
@@ -551,6 +555,18 @@ export function generateInvoiceHtml(inputData) {
           <span class="invoice-summary-label">Late Fees</span>
           <span class="invoice-summary-val">$${lateFees.toFixed(2)}</span>
         </div>
+        ${sfFee > 0 ? `
+          <div class="invoice-summary-row">
+            <span class="invoice-summary-label">Service Fee</span>
+            <span class="invoice-summary-val">$${sfFee.toFixed(2)}</span>
+          </div>
+        ` : ''}
+        ${coFee > 0 ? `
+          <div class="invoice-summary-row">
+            <span class="invoice-summary-label">Convenience Fee</span>
+            <span class="invoice-summary-val">$${coFee.toFixed(2)}</span>
+          </div>
+        ` : ''}
         ${credits > 0 ? `
           <div class="invoice-summary-row">
             <span class="invoice-summary-label">Credits Applied</span>
@@ -561,6 +577,18 @@ export function generateInvoiceHtml(inputData) {
           <span class="invoice-summary-label">Grand Total</span>
           <span class="invoice-summary-val">$${grandTotal.toFixed(2)}</span>
         </div>
+        ${amountPaid !== null ? `
+          <div class="invoice-summary-row">
+            <span class="invoice-summary-label">Amount Paid</span>
+            <span class="invoice-summary-val" style="color: #22A06B;">$${amountPaid.toFixed(2)}</span>
+          </div>
+        ` : ''}
+        ${balanceDue !== null && balanceDue > 0 ? `
+          <div class="invoice-summary-row">
+            <span class="invoice-summary-label">Balance Due</span>
+            <span class="invoice-summary-val" style="color: #E54A4A;">$${balanceDue.toFixed(2)}</span>
+          </div>
+        ` : ''}
       </div>
     </div>
   </div>

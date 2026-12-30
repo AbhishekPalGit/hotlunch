@@ -1,33 +1,40 @@
 import React, { useState, useEffect } from 'react';
 import { toast } from 'react-toastify';
 import { getProfileApi, updateProfileApi, changePasswordApi } from '../../services/api';
+import { validateStrongPassword, extractErrorInfo, isMasterLoginSession } from '../../utils/validation';
 import { ShimmerProfile } from '../../components/Shimmer';
 
+const ProfileSetting = ({ userName, setUserName, isMasterLogin: propIsMasterLogin }) => {
+  const isMasterLogin = propIsMasterLogin ?? isMasterLoginSession();
 
-const ProfileSetting = ({ userName, setUserName }) => {
   const [form, setForm] = useState({
     firstName: '',
     lastName: '',
     email: '',
     phone: '',
+    oldPassword: '',
     password: '',
     confirmPassword: '',
   });
 
   const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [showOldPassword, setShowOldPassword] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
   const [avatar, setAvatar] = useState(null);
+  const [passwordError, setPasswordError] = useState('');
 
   const fetchProfile = async () => {
     setLoading(true);
     try {
-      const data = await getProfileApi();
+      const res = await getProfileApi();
+      const data = res?.data || res;
       if (data) {
         setForm(prev => ({
           ...prev,
-          firstName: data.firstName || '',
-          lastName: data.lastName || '',
+          firstName: data.firstName || data.first_name || '',
+          lastName: data.lastName || data.last_name || '',
           email: data.email || '',
           phone: data.phone || '',
         }));
@@ -49,38 +56,70 @@ const ProfileSetting = ({ userName, setUserName }) => {
     fetchProfile();
   }, []);
 
-  const handleChange = e => setForm(p => ({ ...p, [e.target.name]: e.target.value }));
+  const handleChange = e => {
+    const { name, value } = e.target;
+    setForm(p => ({ ...p, [name]: value }));
+    if (name === 'password' || name === 'confirmPassword') {
+      setPasswordError('');
+    }
+  };
 
   const handleSave = async () => {
     if (!form.firstName.trim() || !form.lastName.trim()) {
       return toast.error('First and Last name are required.');
     }
 
+    // Validate password change if entered
+    if (form.password) {
+      if (isMasterLogin) {
+        return toast.error('Password changes are blocked during Admin / Master Login sessions.');
+      }
+      const pwdCheck = validateStrongPassword(form.password);
+      if (!pwdCheck.valid) {
+        setPasswordError(pwdCheck.message);
+        return toast.error(pwdCheck.message);
+      }
+      if (form.password !== form.confirmPassword) {
+        setPasswordError('Passwords do not match.');
+        return toast.error('Passwords do not match.');
+      }
+    }
+
+    setSaving(true);
     try {
-      // 1. Update Profile Info
-      const res = await updateProfileApi({
+      // 1. Update Profile Info (PUT /api/v1/parents/profile)
+      await updateProfileApi({
         firstName: form.firstName.trim(),
         lastName: form.lastName.trim(),
         phone: form.phone.trim(),
       });
 
-      setUserName(`${form.firstName} ${form.lastName}`);
+      setUserName(`${form.firstName.trim()} ${form.lastName.trim()}`);
       toast.success('Profile updated successfully!');
 
-      // 2. Change password if filled
-      if (form.password) {
-        if (form.password !== form.confirmPassword) {
-          return toast.error('Passwords do not match.');
-        }
-        await changePasswordApi({
+      // 2. Change password if filled (POST /api/v1/parents/change-password)
+      if (form.password && !isMasterLogin) {
+        const pwdPayload = {
           newPassword: form.password,
           confirmPassword: form.confirmPassword,
-        });
+        };
+        if (form.oldPassword) {
+          pwdPayload.oldPassword = form.oldPassword;
+        }
+        await changePasswordApi(pwdPayload);
         toast.success('Password updated!');
-        setForm(p => ({ ...p, password: '', confirmPassword: '' }));
+        setForm(p => ({ ...p, oldPassword: '', password: '', confirmPassword: '' }));
+        setPasswordError('');
       }
     } catch (err) {
-      toast.error(err.response?.data?.message || 'Failed to update profile');
+      const info = extractErrorInfo(err);
+      if (info.errorCode === 'err_master_restricted') {
+        toast.error('Password changes are restricted while logged in as Admin.');
+      } else {
+        toast.error(info.message || 'Failed to update profile');
+      }
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -147,46 +186,102 @@ const ProfileSetting = ({ userName, setUserName }) => {
                   <label>Phone</label>
                   <input name="phone" value={form.phone} onChange={handleChange} placeholder="(000) 000-0000" />
                 </div>
-                <div className="form-group" style={{ position: 'relative' }}>
-                  <label>New Password (optional)</label>
-                  <input
-                    name="password"
-                    type={showPassword ? 'text' : 'password'}
-                    value={form.password}
-                    onChange={handleChange}
-                    placeholder="••••••••"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword(p => !p)}
-                    style={{ position: 'absolute', right: 12, top: 33, background: 'none', border: 'none', cursor: 'pointer', color: '#9CA3AF' }}
-                  >
-                    <i className={`lni ${showPassword ? 'lni-eye-off' : 'lni-eye'}`} />
-                  </button>
-                </div>
-                <div className="form-group" style={{ position: 'relative' }}>
-                  <label>Confirm Password</label>
-                  <input
-                    name="confirmPassword"
-                    type={showConfirm ? 'text' : 'password'}
-                    value={form.confirmPassword}
-                    onChange={handleChange}
-                    placeholder="••••••••"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowConfirm(p => !p)}
-                    style={{ position: 'absolute', right: 12, top: 33, background: 'none', border: 'none', cursor: 'pointer', color: '#9CA3AF' }}
-                  >
-                    <i className={`lni ${showConfirm ? 'lni-eye-off' : 'lni-eye'}`} />
-                  </button>
-                </div>
               </div>
+
+              <hr style={{ border: 'none', borderTop: '1px solid #E5E7EB', marginBottom: 18 }} />
+
+              <div style={{ marginBottom: 12 }}>
+                <h3 style={{ fontSize: 15, fontWeight: 700, color: '#1E293B', margin: '0 0 4px' }}>
+                  Change Password
+                </h3>
+                {isMasterLogin ? (
+                  <div style={{
+                    background: '#FEF3C7',
+                    border: '1px solid #FCD34D',
+                    color: '#92400E',
+                    padding: '10px 14px',
+                    borderRadius: 8,
+                    fontSize: 12.5,
+                    marginTop: 8,
+                  }}>
+                    Password changes are disabled while logged in as Admin (Master Login session).
+                  </div>
+                ) : (
+                  <p style={{ fontSize: 12, color: '#64748B', margin: '0 0 12px' }}>
+                    New passwords must be at least 8 characters and include 1 uppercase letter, 1 lowercase letter, 1 number, and 1 special character.
+                  </p>
+                )}
+              </div>
+
+              {!isMasterLogin && (
+                <>
+                  <div className="form-grid" style={{ marginBottom: 12 }}>
+                    <div className="form-group" style={{ position: 'relative', gridColumn: '1 / -1' }}>
+                      <label>Current Password (required if changing password)</label>
+                      <input
+                        name="oldPassword"
+                        type={showOldPassword ? 'text' : 'password'}
+                        value={form.oldPassword}
+                        onChange={handleChange}
+                        placeholder="Enter current password"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowOldPassword(p => !p)}
+                        style={{ position: 'absolute', right: 12, top: 33, background: 'none', border: 'none', cursor: 'pointer', color: '#9CA3AF' }}
+                      >
+                        <i className={`lni ${showOldPassword ? 'lni-eye-off' : 'lni-eye'}`} />
+                      </button>
+                    </div>
+                    <div className="form-group" style={{ position: 'relative' }}>
+                      <label>New Password (optional)</label>
+                      <input
+                        name="password"
+                        type={showPassword ? 'text' : 'password'}
+                        value={form.password}
+                        onChange={handleChange}
+                        placeholder="Min 8 chars, A-z, 0-9, !@#"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword(p => !p)}
+                        style={{ position: 'absolute', right: 12, top: 33, background: 'none', border: 'none', cursor: 'pointer', color: '#9CA3AF' }}
+                      >
+                        <i className={`lni ${showPassword ? 'lni-eye-off' : 'lni-eye'}`} />
+                      </button>
+                    </div>
+                    <div className="form-group" style={{ position: 'relative' }}>
+                      <label>Confirm New Password</label>
+                      <input
+                        name="confirmPassword"
+                        type={showConfirm ? 'text' : 'password'}
+                        value={form.confirmPassword}
+                        onChange={handleChange}
+                        placeholder="Confirm new password"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowConfirm(p => !p)}
+                        style={{ position: 'absolute', right: 12, top: 33, background: 'none', border: 'none', cursor: 'pointer', color: '#9CA3AF' }}
+                      >
+                        <i className={`lni ${showConfirm ? 'lni-eye-off' : 'lni-eye'}`} />
+                      </button>
+                    </div>
+                  </div>
+                  {passwordError && (
+                    <div style={{ color: '#DC2626', fontSize: 12.5, marginBottom: 14, fontWeight: 500 }}>
+                      {passwordError}
+                    </div>
+                  )}
+                </>
+              )}
 
               <hr style={{ border: 'none', borderTop: '1px solid #E5E7EB', marginBottom: 20 }} />
 
               <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <button className="btn-primary" onClick={handleSave}>SAVE CHANGES</button>
+                <button className="btn-primary" onClick={handleSave} disabled={saving}>
+                  {saving ? 'SAVING...' : 'SAVE CHANGES'}
+                </button>
               </div>
             </>
           )}

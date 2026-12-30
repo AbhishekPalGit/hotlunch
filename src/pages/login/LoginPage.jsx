@@ -1,20 +1,47 @@
-import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useState, useEffect } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { toast } from 'react-toastify';
 import {
   loginApi,
+  forgotPasswordApi,
+  resetPasswordApi,
   verifyCampusApi,
   checkParentExistApi,
   getGradesApi,
   getClassroomsApi,
   registerApi
 } from '../../services/api';
+import { validateStrongPassword, extractErrorInfo } from '../../utils/validation';
+import CustomSelect from '../../components/CustomSelect';
 
-const LoginPage = ({ onLoginSuccess }) => {
+const LoginPage = ({ onLoginSuccess, initialMode = 'login' }) => {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const urlToken = searchParams.get('token') || '';
 
-  // Mode: 'login' | 'register'
-  const [authMode, setAuthMode] = useState('login');
+  // Mode: 'login' | 'register' | 'forgot' | 'reset'
+  const [authMode, setAuthMode] = useState(() => (urlToken || initialMode === 'reset' ? 'reset' : initialMode));
+
+  // Forgot & Reset Password State
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotLoading, setForgotLoading] = useState(false);
+  const [forgotSentMsg, setForgotSentMsg] = useState('');
+
+  const [resetToken, setResetToken] = useState(urlToken);
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  const [resetLoading, setResetLoading] = useState(false);
+  const [resetError, setResetError] = useState('');
+  const [resetSuccessMsg, setResetSuccessMsg] = useState('');
+
+  useEffect(() => {
+    if (urlToken) {
+      setResetToken(urlToken);
+      setAuthMode('reset');
+    } else if (initialMode === 'reset') {
+      setAuthMode('reset');
+    }
+  }, [urlToken, initialMode]);
 
   // ----------------------------------------------------
   // LOGIN STATE
@@ -128,9 +155,16 @@ const LoginPage = ({ onLoginSuccess }) => {
         localStorage.setItem('user_details', JSON.stringify(userToStore));
         localStorage.setItem('is_logged_in', 'true');
 
-        if (onLoginSuccess) onLoginSuccess(userToStore);
+        const isMaster = Boolean(response.isMasterLogin);
+        const tenantObj = response.tenant || null;
+        localStorage.setItem('is_master_login', isMaster ? 'true' : 'false');
+        if (tenantObj && typeof tenantObj === 'object') {
+          localStorage.setItem('tenant_config', JSON.stringify(tenantObj));
+        }
 
-        toast.success(`Welcome back, ${full}!`);
+        if (onLoginSuccess) onLoginSuccess(userToStore, { isMasterLogin: isMaster, tenant: tenantObj });
+
+        toast.success(isMaster ? `Logged in as Admin (${full})` : `Welcome back, ${full}!`);
         navigate('/dashboard');
       } else {
         const msg = response?.message || 'Login failed. Please check your credentials.';
@@ -138,11 +172,80 @@ const LoginPage = ({ onLoginSuccess }) => {
         toast.error(msg);
       }
     } catch (err) {
-      const msg = err.response?.data?.message || 'Invalid email or password.';
+      const info = extractErrorInfo(err);
+      const msg = info.message || 'Invalid email or password.';
       setLoginError(msg);
       toast.error(msg);
     } finally {
       setLoginLoading(false);
+    }
+  };
+
+  // Forgot Password Submit
+  const handleForgotSubmit = async (e) => {
+    e.preventDefault();
+    const emailClean = forgotEmail.trim();
+    if (!emailClean || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailClean)) {
+      toast.error('Please enter a valid email address.');
+      return;
+    }
+    setForgotLoading(true);
+    setForgotSentMsg('');
+    try {
+      const res = await forgotPasswordApi(emailClean);
+      const msg = res?.message || 'If an account exists with this email, a password reset link has been sent.';
+      setForgotSentMsg(msg);
+      toast.success(msg);
+    } catch (err) {
+      const info = extractErrorInfo(err);
+      toast.error(info.message || 'Unable to process request right now. Please try again later.');
+    } finally {
+      setForgotLoading(false);
+    }
+  };
+
+  // Reset Password Submit
+  const handleResetSubmit = async (e) => {
+    e.preventDefault();
+    setResetError('');
+    setResetSuccessMsg('');
+
+    if (!resetToken.trim()) {
+      setResetError('Reset token is required.');
+      return;
+    }
+    const pwdCheck = validateStrongPassword(resetNewPassword);
+    if (!pwdCheck.valid) {
+      setResetError(pwdCheck.message);
+      return;
+    }
+    if (resetNewPassword !== resetConfirmPassword) {
+      setResetError('Passwords do not match.');
+      return;
+    }
+
+    setResetLoading(true);
+    try {
+      const res = await resetPasswordApi({
+        token: resetToken.trim(),
+        newPassword: resetNewPassword,
+        confirmPassword: resetConfirmPassword,
+      });
+      const msg = res?.message || 'Password reset successfully! You can now sign in with your new password.';
+      setResetSuccessMsg(msg);
+      toast.success(msg);
+      setResetNewPassword('');
+      setResetConfirmPassword('');
+      setTimeout(() => {
+        setAuthMode('login');
+        navigate('/login', { replace: true });
+      }, 1500);
+    } catch (err) {
+      const info = extractErrorInfo(err);
+      setResetError(info.message || 'Could not reset password. The token may be invalid or expired.');
+      toast.error(info.message || 'Password reset failed.');
+    } finally {
+      setResetLoading(false);
     }
   };
 
@@ -374,9 +477,12 @@ const LoginPage = ({ onLoginSuccess }) => {
     if (!regPassword) {
       setRegPasswordError('Password is required');
       hasErr = true;
-    } else if (regPassword.length < 6) {
-      setRegPasswordError('Password must be at least 6 characters');
-      hasErr = true;
+    } else {
+      const pwdCheck = validateStrongPassword(regPassword);
+      if (!pwdCheck.valid) {
+        setRegPasswordError(pwdCheck.message);
+        hasErr = true;
+      }
     }
     if (regPassword !== regConfirmPassword) {
       setRegConfirmPasswordError('Passwords do not match');
@@ -619,7 +725,15 @@ const LoginPage = ({ onLoginSuccess }) => {
                     />
                     <span>Remember me</span>
                   </label>
-                  <button type="button" className="forgot-link" onClick={() => toast.info('Password reset instructions sent to admin.')}>
+                  <button
+                    type="button"
+                    className="forgot-link"
+                    onClick={() => {
+                      setForgotEmail(login || '');
+                      setForgotSentMsg('');
+                      setAuthMode('forgot');
+                    }}
+                  >
                     Forgot password?
                   </button>
                 </div>
@@ -633,6 +747,160 @@ const LoginPage = ({ onLoginSuccess }) => {
                 <p>New parent? <span className="link-span" onClick={() => setAuthMode('register')}>Create an Account</span></p>
               </div>
             </>
+          )}
+
+          {/* ------------------------------------------------------------------ */}
+          {/* TAB 1B: FORGOT PASSWORD FORM */}
+          {/* ------------------------------------------------------------------ */}
+          {authMode === 'forgot' && (
+            <form onSubmit={handleForgotSubmit} className="login-form">
+              <div style={{ marginBottom: 14 }}>
+                <h3 style={{ fontSize: 17, fontWeight: 700, color: '#1E293B', margin: '0 0 6px' }}>
+                  Forgot Your Password?
+                </h3>
+                <p style={{ fontSize: 13, color: '#64748B', margin: 0, lineHeight: 1.5 }}>
+                  Enter your registered parent email address and we will send you a password reset link.
+                </p>
+              </div>
+
+              {forgotSentMsg && (
+                <div style={{
+                  background: '#ECFDF5',
+                  border: '1px solid #A7F3D0',
+                  color: '#065F46',
+                  padding: '10px 14px',
+                  borderRadius: 8,
+                  fontSize: 13,
+                  marginBottom: 14,
+                }}>
+                  {forgotSentMsg}
+                </div>
+              )}
+
+              <div className="form-group">
+                <label htmlFor="forgot-email">Email Address</label>
+                <div className="input-wrapper">
+                  <i className="input-icon lni lni-envelope" />
+                  <input
+                    id="forgot-email"
+                    type="email"
+                    placeholder="parent@example.com"
+                    value={forgotEmail}
+                    onChange={(e) => setForgotEmail(e.target.value)}
+                    disabled={forgotLoading}
+                    required
+                  />
+                </div>
+              </div>
+
+              <button type="submit" className="login-submit-btn" disabled={forgotLoading}>
+                {forgotLoading ? 'Sending...' : 'Send Reset Instructions'}
+              </button>
+
+              <div className="login-footer-notes" style={{ display: 'flex', justifyContent: 'space-between', marginTop: 14 }}>
+                <span className="link-span" onClick={() => setAuthMode('login')}>
+                  ← Back to Sign In
+                </span>
+                <span className="link-span" onClick={() => setAuthMode('reset')}>
+                  Have a reset token?
+                </span>
+              </div>
+            </form>
+          )}
+
+          {/* ------------------------------------------------------------------ */}
+          {/* TAB 1C: RESET PASSWORD FORM */}
+          {/* ------------------------------------------------------------------ */}
+          {authMode === 'reset' && (
+            <form onSubmit={handleResetSubmit} className="login-form">
+              <div style={{ marginBottom: 14 }}>
+                <h3 style={{ fontSize: 17, fontWeight: 700, color: '#1E293B', margin: '0 0 6px' }}>
+                  Reset Password
+                </h3>
+                <p style={{ fontSize: 12.5, color: '#64748B', margin: 0, lineHeight: 1.5 }}>
+                  Must be at least 8 characters with 1 uppercase, 1 lowercase, 1 number, and 1 special character.
+                </p>
+              </div>
+
+              {resetError && (
+                <div className="login-error-alert" style={{ marginBottom: 12 }}>
+                  <i className="lni lni-warning" />
+                  <span>{resetError}</span>
+                </div>
+              )}
+
+              {resetSuccessMsg && (
+                <div style={{
+                  background: '#ECFDF5',
+                  border: '1px solid #A7F3D0',
+                  color: '#065F46',
+                  padding: '10px 14px',
+                  borderRadius: 8,
+                  fontSize: 13,
+                  marginBottom: 12,
+                }}>
+                  {resetSuccessMsg}
+                </div>
+              )}
+
+              <div className="form-group">
+                <label htmlFor="reset-token">Reset Token</label>
+                <div className="input-wrapper">
+                  <i className="input-icon lni lni-key" />
+                  <input
+                    id="reset-token"
+                    type="text"
+                    placeholder="Paste reset token"
+                    value={resetToken}
+                    onChange={(e) => { setResetToken(e.target.value); setResetError(''); }}
+                    disabled={resetLoading}
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="form-group">
+                <label htmlFor="reset-new-password">New Password</label>
+                <div className="input-wrapper">
+                  <i className="input-icon lni lni-lock-alt" />
+                  <input
+                    id="reset-new-password"
+                    type="password"
+                    placeholder="Min 8 chars, A-z, 0-9, !@#"
+                    value={resetNewPassword}
+                    onChange={(e) => { setResetNewPassword(e.target.value); setResetError(''); }}
+                    disabled={resetLoading}
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="form-group">
+                <label htmlFor="reset-confirm-password">Confirm New Password</label>
+                <div className="input-wrapper">
+                  <i className="input-icon lni lni-lock-alt" />
+                  <input
+                    id="reset-confirm-password"
+                    type="password"
+                    placeholder="Re-enter new password"
+                    value={resetConfirmPassword}
+                    onChange={(e) => { setResetConfirmPassword(e.target.value); setResetError(''); }}
+                    disabled={resetLoading}
+                    required
+                  />
+                </div>
+              </div>
+
+              <button type="submit" className="login-submit-btn" disabled={resetLoading}>
+                {resetLoading ? 'Resetting...' : 'Reset Password'}
+              </button>
+
+              <div className="login-footer-notes" style={{ marginTop: 14 }}>
+                <span className="link-span" onClick={() => { setAuthMode('login'); navigate('/login'); }}>
+                  ← Back to Sign In
+                </span>
+              </div>
+            </form>
           )}
 
           {/* ------------------------------------------------------------------ */}
@@ -851,8 +1119,9 @@ const LoginPage = ({ onLoginSuccess }) => {
                           <div className="form-group" style={{ marginBottom: 0 }}>
                             <label style={{ fontSize: 11.5, fontWeight: 600, color: '#475569' }}>Grade</label>
                             <div className={`input-wrapper select-wrapper ${childErr.grade ? 'has-error' : ''}`}>
-                              <i className="input-icon lni lni-graduation" />
-                              <select
+                              <i className="input-icon lni lni-graduation" style={{ zIndex: 2 }} />
+                              <CustomSelect
+                                className="login-select-control"
                                 value={child.grade}
                                 onChange={(e) => handleStudentGradeChange(idx, e.target.value)}
                                 disabled={!child.verifiedCampus}
@@ -861,8 +1130,7 @@ const LoginPage = ({ onLoginSuccess }) => {
                                 {(child.gradesList && child.gradesList.length > 0 ? child.gradesList : DEFAULT_GRADES).map(g => (
                                   <option key={g.id} value={g.id}>{g.name}</option>
                                 ))}
-                              </select>
-                              <i className="select-arrow lni lni-chevron-down" />
+                              </CustomSelect>
                             </div>
                             {childErr.grade && <span className="field-error">{childErr.grade}</span>}
                           </div>
@@ -870,8 +1138,9 @@ const LoginPage = ({ onLoginSuccess }) => {
                           <div className="form-group" style={{ marginBottom: 0 }}>
                             <label style={{ fontSize: 11.5, fontWeight: 600, color: '#475569' }}>Classroom</label>
                             <div className={`input-wrapper select-wrapper ${childErr.classroom ? 'has-error' : ''}`}>
-                              <i className="input-icon lni lni-display-alt" />
-                              <select
+                              <i className="input-icon lni lni-display-alt" style={{ zIndex: 2 }} />
+                              <CustomSelect
+                                className="login-select-control"
                                 value={child.classroom}
                                 onChange={(e) => handleChildChange(idx, 'classroom', e.target.value)}
                                 disabled={!child.grade}
@@ -880,8 +1149,7 @@ const LoginPage = ({ onLoginSuccess }) => {
                                 {(child.classroomsList && child.classroomsList.length > 0 ? child.classroomsList : DEFAULT_CLASSROOMS).map(cr => (
                                   <option key={cr.id} value={cr.id}>{cr.name}</option>
                                 ))}
-                              </select>
-                              <i className="select-arrow lni lni-chevron-down" />
+                              </CustomSelect>
                             </div>
                             {childErr.classroom && <span className="field-error">{childErr.classroom}</span>}
                           </div>

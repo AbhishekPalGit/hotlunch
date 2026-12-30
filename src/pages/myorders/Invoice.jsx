@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { toast } from 'react-toastify';
 import { getOrderDetailsApi, cancelOrderApi } from '../../services/api';
+import { extractErrorInfo } from '../../utils/validation';
 import { downloadInvoicePdf } from '../../utils/invoiceGenerator';
 import './Invoice.css';
 
@@ -658,7 +659,11 @@ const Invoice = ({ orderId: propOrderId, onBack }) => {
     try {
       const res = await cancelOrderApi(cleanOrderId);
       if (res && res.status === 'success') {
-        toast.success(`Order #${cleanOrderId} cancelled successfully`);
+        const coFeeRefund = parseFloat(res.returnCoFee ?? res.data?.returnCoFee ?? 0);
+        const refundNote = coFeeRefund > 0
+          ? ` (including $${coFeeRefund.toFixed(2)} convenience fee refunded to wallet)`
+          : '';
+        toast.success(`Order #${cleanOrderId} cancelled successfully${refundNote}`);
         setInvoiceData(prev => {
           if (!prev) return prev;
           return {
@@ -671,7 +676,14 @@ const Invoice = ({ orderId: propOrderId, onBack }) => {
         toast.error(res?.message || 'Failed to cancel order');
       }
     } catch (err) {
-      toast.error(err.response?.data?.message || 'Error cancelling order');
+      const info = extractErrorInfo(err);
+      if (info.errorCode === 'err_cancel_past_date') {
+        toast.error(info.message || 'Orders for past or already-served meal dates cannot be cancelled.');
+      } else if (info.errorCode === 'err_cancel_deadline') {
+        toast.error(info.message || 'The cancellation deadline for this order has already passed.');
+      } else {
+        toast.error(info.message || 'Error cancelling order');
+      }
     } finally {
       setCancelling(false);
     }
@@ -897,6 +909,24 @@ const Invoice = ({ orderId: propOrderId, onBack }) => {
               </span>
             </div>
 
+            {parseFloat(financialBreakdown.sfFee ?? order.sfFee ?? 0) > 0 && (
+              <div className="invoice-summary-row">
+                <span className="invoice-summary-label">Service Fee</span>
+                <span className="invoice-summary-val">
+                  ${parseFloat(financialBreakdown.sfFee ?? order.sfFee ?? 0).toFixed(2)}
+                </span>
+              </div>
+            )}
+
+            {parseFloat(financialBreakdown.coFee ?? order.coFee ?? 0) > 0 && (
+              <div className="invoice-summary-row">
+                <span className="invoice-summary-label">Convenience Fee</span>
+                <span className="invoice-summary-val">
+                  ${parseFloat(financialBreakdown.coFee ?? order.coFee ?? 0).toFixed(2)}
+                </span>
+              </div>
+            )}
+
             {parseFloat(financialBreakdown.creditsApplied || order.credits || 0) > 0 && (
               <div className="invoice-summary-row">
                 <span className="invoice-summary-label">Credits Applied</span>
@@ -912,12 +942,30 @@ const Invoice = ({ orderId: propOrderId, onBack }) => {
                 ${grandTotalVal.toFixed(2)}
               </span>
             </div>
+
+            {financialBreakdown.amountPaid !== undefined && (
+              <div className="invoice-summary-row">
+                <span className="invoice-summary-label">Amount Paid</span>
+                <span className="invoice-summary-val" style={{ color: '#22A06B', fontWeight: 600 }}>
+                  ${parseFloat(financialBreakdown.amountPaid || 0).toFixed(2)}
+                </span>
+              </div>
+            )}
+
+            {financialBreakdown.balanceDue !== undefined && parseFloat(financialBreakdown.balanceDue) > 0 && (
+              <div className="invoice-summary-row">
+                <span className="invoice-summary-label">Balance Due</span>
+                <span className="invoice-summary-val" style={{ color: '#E54A4A', fontWeight: 700 }}>
+                  ${parseFloat(financialBreakdown.balanceDue || 0).toFixed(2)}
+                </span>
+              </div>
+            )}
           </div>
         </div>
 
         {/* ── Action Buttons (Bottom Right) ── */}
         <div className="invoice-bottom-actions">
-          {actions.canCancel !== false && !isCancelled && !isPaid && (
+          {((actions.canCancel === true) || (actions.canCancel !== false && !isPaid)) && !isCancelled && (
             <button
               type="button"
               className="btn-invoice-cancel"

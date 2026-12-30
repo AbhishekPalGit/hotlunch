@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { getCreditHistoryApi } from '../../services/api';
 import { ShimmerTable } from '../../components/Shimmer';
+import CustomSelect from '../../components/CustomSelect';
 
 
 const CreditHistory = () => {
@@ -103,11 +104,15 @@ const CreditHistory = () => {
           value={orderIdFilter}
           onChange={e => { setOrderIdFilter(e.target.value); setPage(1); }}
         />
-        <select value={typeFilter} onChange={e => { setTypeFilter(e.target.value); setPage(1); }}>
-          <option>All Types</option>
-          <option>CREDIT</option>
-          <option>DEBIT</option>
-        </select>
+        <CustomSelect
+          className="filter-bar-select"
+          value={typeFilter}
+          onChange={e => { setTypeFilter(e.target.value); setPage(1); }}
+        >
+          <option value="All Types">All Types</option>
+          <option value="CREDIT">CREDIT</option>
+          <option value="DEBIT">DEBIT</option>
+        </CustomSelect>
       </div>
 
       {/* Table */}

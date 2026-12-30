@@ -1,6 +1,14 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { toast } from 'react-toastify';
-import { verifyCampusApi, getGradesApi, getClassroomsApi } from '../services/api';
+import {
+  verifyCampusApi,
+  getGradesApi,
+  getClassroomsApi,
+  getDrinksApi,
+  getProgramsApi,
+} from '../services/api';
+import { getStoredTenant } from '../utils/validation';
+import CustomSelect from './CustomSelect';
 
 export const ALLERGENS_LIST = [
   // Column 1
@@ -24,8 +32,13 @@ export default function CreateChildModal({
   isOpen,
   onClose,
   student = null,
-  onSave
+  onSave,
+  tenantConfig: propTenantConfig,
 }) {
+  const tenantConfig = propTenantConfig || getStoredTenant();
+  const defaultDrinkEnabled = Number(tenantConfig?.defaultDrink) === 1 || tenantConfig?.defaultDrink === true;
+  const preferredSizeEnabled = tenantConfig?.preferredSize === undefined || Number(tenantConfig?.preferredSize) !== 0;
+
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [campusCode, setCampusCode] = useState('');
@@ -39,6 +52,13 @@ export default function CreateChildModal({
   const [classroomsList, setClassroomsList] = useState([]);
   const [loadingClassrooms, setLoadingClassrooms] = useState(false);
 
+  // Drinks lookup (when tenant.defaultDrink == 1)
+  const [drinksList, setDrinksList] = useState([]);
+  const [selectedDrink, setSelectedDrink] = useState('');
+
+  // Campus programs lookup (read-only display only)
+  const [campusPrograms, setCampusPrograms] = useState([]);
+
   const [grade, setGrade] = useState('');
   const [classroom, setClassroom] = useState('');
   const [preferredSize, setPreferredSize] = useState('Regular'); // 'Regular' | 'Small' | 'Large'
@@ -46,6 +66,31 @@ export default function CreateChildModal({
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const debounceTimerRef = useRef(null);
+
+  // Fetch favorite drinks list when modal opens
+  useEffect(() => {
+    if (!isOpen) return;
+    getDrinksApi()
+      .then((res) => {
+        const list = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
+        setDrinksList(list);
+      })
+      .catch(() => setDrinksList([]));
+  }, [isOpen]);
+
+  // Fetch active campus programs for read-only display whenever verifiedCampus changes
+  useEffect(() => {
+    if (!isOpen || !verifiedCampus?.campusId) {
+      setCampusPrograms([]);
+      return;
+    }
+    getProgramsApi(verifiedCampus.campusId, true)
+      .then((res) => {
+        const list = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
+        setCampusPrograms(list);
+      })
+      .catch(() => setCampusPrograms([]));
+  }, [isOpen, verifiedCampus?.campusId]);
 
   // Initialize or reset form state when opened
   useEffect(() => {
@@ -55,8 +100,15 @@ export default function CreateChildModal({
         setFirstName(student.firstName || parts[0] || '');
         setLastName(student.lastName || parts.slice(1).join(' ') || '');
         setCampusCode(student.campusCode || student.campus || '');
-        setPreferredSize(student.preferredSize || student.size || 'Regular');
-        
+
+        let initSize = 'Regular';
+        if (student.preferredSize === 1 || student.size === 'Small') initSize = 'Small';
+        else if (student.preferredSize === 2 || student.size === 'Large') initSize = 'Large';
+        setPreferredSize(initSize);
+
+        const initDrink = student.drinkInfo?.id ?? student.drink ?? '';
+        setSelectedDrink(initDrink ? String(initDrink) : '');
+
         let initialAllergens = [];
         if (Array.isArray(student.allergens)) {
           initialAllergens = student.allergens;
@@ -65,12 +117,12 @@ export default function CreateChildModal({
         }
         setSelectedAllergens(initialAllergens);
 
-        const cId = student.campusId || 465;
-        const cName = student.campus || 'Verified Campus';
+        const cId = student.campusId || student.campusInfo?.id || 465;
+        const cName = student.campusInfo?.name || student.campus || 'Verified Campus';
         setVerifiedCampus({ name: cName, campusId: cId });
 
         // Load grades and classrooms in sequence
-        loadCascadeForCampus(cId, student.gradeId || student.grade, student.classroomId || student.classroom);
+        loadCascadeForCampus(cId, student.gradeId || student.gradeInfo?.id || student.grade, student.classroomId || student.classInfo?.id || student.classroom);
       } else {
         // Reset form for new child
         setFirstName('');
@@ -83,6 +135,7 @@ export default function CreateChildModal({
         setGrade('');
         setClassroom('');
         setPreferredSize('Regular');
+        setSelectedDrink('');
         setSelectedAllergens([]);
       }
     }
@@ -100,7 +153,6 @@ export default function CreateChildModal({
     setLoadingGrades(true);
     setLoadingClassrooms(true);
     try {
-      // Step 2: Call Grades API on the basis of verified campusId
       const gRes = await getGradesApi(campusId);
       let glist = [];
       if (gRes && gRes.status === 'success' && Array.isArray(gRes.data)) {
@@ -113,6 +165,10 @@ export default function CreateChildModal({
       setGradesList(glist);
 
       let targetGradeId = preferredGradeId;
+      if (targetGradeId && !glist.some(g => String(g.id) === String(targetGradeId))) {
+        const byName = glist.find(g => String(g.name).toLowerCase() === String(targetGradeId).toLowerCase());
+        targetGradeId = byName ? byName.id : null;
+      }
       if (!targetGradeId && glist.length > 0) {
         targetGradeId = glist[0].id;
       }
@@ -120,7 +176,6 @@ export default function CreateChildModal({
         setGrade(String(targetGradeId));
       }
 
-      // Step 3: Call Classroom API on the basis of selected grade and campusId
       let clist = [];
       if (targetGradeId) {
         try {
@@ -137,7 +192,6 @@ export default function CreateChildModal({
         }
       }
 
-      // Fallback: If no classrooms found for grade, fetch all classrooms for campus
       if (clist.length === 0) {
         try {
           const cResAll = await getClassroomsApi('', campusId);
@@ -153,6 +207,10 @@ export default function CreateChildModal({
 
       setClassroomsList(clist);
       let targetRoomId = preferredClassroomId;
+      if (targetRoomId && !clist.some(c => String(c.id) === String(targetRoomId))) {
+        const byName = clist.find(c => String(c.name).toLowerCase() === String(targetRoomId).toLowerCase());
+        targetRoomId = byName ? byName.id : null;
+      }
       if (!targetRoomId && clist.length > 0) {
         targetRoomId = clist[0].id;
       }
@@ -199,7 +257,6 @@ export default function CreateChildModal({
         setVerifiedCampus(campusInfo);
         toast.success(`Campus verified: ${campusInfo.name}`);
 
-        // Automatically trigger Step 2 & 3: grades and classrooms
         await loadCascadeForCampus(cid);
       } else {
         setCampusError(res?.message || 'Invalid campus code');
@@ -222,7 +279,6 @@ export default function CreateChildModal({
     }
   };
 
-  // Handle typing in campus code with debounced auto-verify
   const handleCampusCodeChange = (e) => {
     const val = e.target.value;
     setCampusCode(val);
@@ -243,7 +299,6 @@ export default function CreateChildModal({
     }
   };
 
-  // Step 2 & 3 when parent manually changes Grade: fetch corresponding classrooms
   const handleGradeChange = async (selectedGradeId) => {
     setGrade(selectedGradeId);
     setClassroom('');
@@ -265,7 +320,6 @@ export default function CreateChildModal({
         clist = cRes;
       }
 
-      // If empty for this grade, fetch all classrooms for campus as fallback
       if (clist.length === 0) {
         const cResAll = await getClassroomsApi('', cid);
         if (cResAll && cResAll.status === 'success' && Array.isArray(cResAll.data)) {
@@ -303,7 +357,7 @@ export default function CreateChildModal({
     try {
       const selectedGradeObj = gradesList.find(g => String(g.id) === String(grade)) || { name: grade || '1' };
       const selectedRoomObj = classroomsList.find(c => String(c.id) === String(classroom)) || { name: classroom || '1' };
-      
+
       const sizeValue = preferredSize === 'Small' ? 1 : (preferredSize === 'Large' ? 2 : 0);
 
       const payload = {
@@ -319,8 +373,13 @@ export default function CreateChildModal({
         classroomId: classroom || 1,
         preferredSize: sizeValue,
         size: preferredSize,
-        allergens: selectedAllergens
+        allergens: selectedAllergens,
       };
+
+      // Include drink field only when tenant.defaultDrink == 1 or drinks list is enabled
+      if (defaultDrinkEnabled || drinksList.length > 0) {
+        payload.drink = selectedDrink ? parseInt(selectedDrink, 10) : null;
+      }
 
       if (onSave) {
         await onSave(payload);
@@ -336,14 +395,17 @@ export default function CreateChildModal({
 
   if (!isOpen) return null;
 
-  // Split allergens into 3 equal columns of 4
   const col1 = ALLERGENS_LIST.slice(0, 4);
   const col2 = ALLERGENS_LIST.slice(4, 8);
   const col3 = ALLERGENS_LIST.slice(8, 12);
 
+  const showDrinkSelector = drinksList.length > 0 || defaultDrinkEnabled;
+  const assignedProgramName = student?.categoryInfo?.name || (student?.program && student.program !== '--' ? student.program : '');
+  const campusChanged = student && verifiedCampus && Number(verifiedCampus.campusId) !== Number(student.campusId || student.campusInfo?.id);
+
   return (
     <div className="create-child-modal-overlay" onClick={onClose}>
-      <div className="create-child-modal-card" onClick={e => e.stopPropagation()}>
+      <div className="create-child-modal-card" onClick={e => e.stopPropagation()} style={{ maxHeight: '92vh', overflowY: 'auto' }}>
         <h2 className="create-child-title">
           {student ? 'Edit Child' : 'Create Child'}
         </h2>
@@ -358,7 +420,6 @@ export default function CreateChildModal({
                 className="create-child-input"
                 value={firstName}
                 onChange={e => setFirstName(e.target.value)}
-                placeholder=""
                 autoFocus
               />
             </div>
@@ -370,14 +431,12 @@ export default function CreateChildModal({
                 className="create-child-input"
                 value={lastName}
                 onChange={e => setLastName(e.target.value)}
-                placeholder=""
               />
             </div>
           </div>
 
           {/* Row 2: Campus Code, Grade, Classroom/Division */}
           <div className="create-child-row-3col">
-            {/* Campus Code with inline verify button */}
             <div className="create-child-field campus-field">
               <label className="create-child-label">Campus Code</label>
               <div className="campus-input-wrapper">
@@ -397,7 +456,6 @@ export default function CreateChildModal({
                       handleVerifyCampus();
                     }
                   }}
-                  placeholder=""
                 />
                 <button
                   type="button"
@@ -421,10 +479,9 @@ export default function CreateChildModal({
               )}
             </div>
 
-            {/* Grade */}
             <div className="create-child-field">
               <label className="create-child-label">Grade</label>
-              <select
+              <CustomSelect
                 className="create-child-select"
                 value={grade}
                 onChange={e => handleGradeChange(e.target.value)}
@@ -444,13 +501,12 @@ export default function CreateChildModal({
                     ))}
                   </>
                 )}
-              </select>
+              </CustomSelect>
             </div>
 
-            {/* Classroom/Division */}
             <div className="create-child-field">
               <label className="create-child-label">Classroom/Division</label>
-              <select
+              <CustomSelect
                 className="create-child-select"
                 value={classroom}
                 onChange={e => setClassroom(e.target.value)}
@@ -472,95 +528,109 @@ export default function CreateChildModal({
                     ))}
                   </>
                 )}
-              </select>
+              </CustomSelect>
             </div>
           </div>
+
+          {/* Read-only Program Assignment & Active Campus Programs */}
+          {(assignedProgramName || campusPrograms.length > 0) && (
+            <div style={{
+              background: '#F8FAFC',
+              border: '1px solid #E2E8F0',
+              borderRadius: 8,
+              padding: '10px 14px',
+              marginBottom: 14,
+              fontSize: 12,
+              color: '#475569',
+            }}>
+              {assignedProgramName && (
+                <div style={{ marginBottom: campusPrograms.length > 0 ? 6 : 0 }}>
+                  <strong>Assigned Program (Read-only):</strong>{' '}
+                  <span style={{ color: '#006D77', fontWeight: 600 }}>
+                    {assignedProgramName}
+                    {student?.categoryInfo?.discount ? ` (${student.categoryInfo.discount}% discount)` : ''}
+                  </span>
+                  {campusChanged && (
+                    <span style={{ display: 'block', color: '#D97706', marginTop: 2 }}>
+                      Note: Changing campus automatically clears program assignment.
+                    </span>
+                  )}
+                </div>
+              )}
+              {campusPrograms.length > 0 && (
+                <div>
+                  <span style={{ fontWeight: 600, color: '#64748B' }}>Active Campus Programs (Admin-assigned):</span>{' '}
+                  {campusPrograms.map(p => `${p.name}${p.discount ? ` (${p.discount}% off)` : ''}`).join(', ')}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Favorite Drink (when tenant.defaultDrink == 1 and drinks exist) */}
+          {showDrinkSelector && drinksList.length > 0 && (
+            <div className="create-child-field" style={{ marginBottom: 16 }}>
+              <label className="create-child-label">Favorite Drink (Optional)</label>
+              <CustomSelect
+                className="create-child-select"
+                value={selectedDrink}
+                onChange={e => setSelectedDrink(e.target.value)}
+              >
+                <option value="">None (No Default Drink)</option>
+                {drinksList.map(d => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}{parseFloat(d.sp || 0) > 0 ? ` (+$${parseFloat(d.sp).toFixed(2)})` : ''}
+                  </option>
+                ))}
+              </CustomSelect>
+            </div>
+          )}
 
           {/* Row 3: Preferred Size */}
-          <div className="create-child-size-row">
-            <span className="create-child-size-label">Preferred Size</span>
-            <div className="create-child-radio-group">
-              {['Regular', 'Small', 'Large'].map(size => (
-                <label className="create-child-radio-label" key={size}>
-                  <input
-                    type="radio"
-                    name="preferredSize"
-                    value={size}
-                    checked={preferredSize === size}
-                    onChange={() => setPreferredSize(size)}
-                  />
-                  <span>{size}</span>
-                </label>
-              ))}
+          {preferredSizeEnabled && (
+            <div className="create-child-size-row">
+              <span className="create-child-size-label">Preferred Size</span>
+              <div className="create-child-radio-group">
+                {['Regular', 'Small', 'Large'].map(size => (
+                  <label className="create-child-radio-label" key={size}>
+                    <input
+                      type="radio"
+                      name="preferredSize"
+                      value={size}
+                      checked={preferredSize === size}
+                      onChange={() => setPreferredSize(size)}
+                    />
+                    <span>{size}</span>
+                  </label>
+                ))}
+              </div>
             </div>
-          </div>
+          )}
 
-          {/* Row 4: Alergens (3 Columns of Checkboxes) */}
+          {/* Row 4: Allergens (3 Columns of Checkboxes) */}
           <div className="create-child-allergens-section">
-            <div className="create-child-allergens-title">Alergens</div>
+            <div className="create-child-allergens-title">Allergens</div>
             <div className="create-child-allergens-grid">
-              {/* Column 1 */}
-              <div className="create-child-allergens-col">
-                {col1.map(allergen => {
-                  const isChecked = selectedAllergens.includes(allergen);
-                  return (
-                    <div
-                      className="create-child-checkbox-item"
-                      key={allergen}
-                      onClick={() => toggleAllergen(allergen)}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={isChecked}
-                        readOnly
-                      />
-                      <span>{allergen}</span>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Column 2 */}
-              <div className="create-child-allergens-col">
-                {col2.map(allergen => {
-                  const isChecked = selectedAllergens.includes(allergen);
-                  return (
-                    <div
-                      className="create-child-checkbox-item"
-                      key={allergen}
-                      onClick={() => toggleAllergen(allergen)}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={isChecked}
-                        readOnly
-                      />
-                      <span>{allergen}</span>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Column 3 */}
-              <div className="create-child-allergens-col">
-                {col3.map(allergen => {
-                  const isChecked = selectedAllergens.includes(allergen);
-                  return (
-                    <div
-                      className="create-child-checkbox-item"
-                      key={allergen}
-                      onClick={() => toggleAllergen(allergen)}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={isChecked}
-                        readOnly
-                      />
-                      <span>{allergen}</span>
-                    </div>
-                  );
-                })}
-              </div>
+              {[col1, col2, col3].map((col, cIdx) => (
+                <div className="create-child-allergens-col" key={cIdx}>
+                  {col.map(allergen => {
+                    const isChecked = selectedAllergens.includes(allergen);
+                    return (
+                      <div
+                        className="create-child-checkbox-item"
+                        key={allergen}
+                        onClick={() => toggleAllergen(allergen)}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          readOnly
+                        />
+                        <span>{allergen}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
             </div>
           </div>
 

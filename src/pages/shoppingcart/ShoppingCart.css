@@ -214,11 +214,13 @@
 .cart-pagesize-select {
   appearance: none;
   -webkit-appearance: none;
+  -moz-appearance: none;
+  background-image: none;
   height: 38px;
-  padding: 0 28px 0 12px;
+  padding: 0 34px 0 12px;
   border: 1px solid #E2E8F0;
   border-radius: 8px;
-  background: #FFFFFF;
+  background-color: #FFFFFF;
   font-size: 13px;
   color: #64748B;
   cursor: pointer;
@@ -233,10 +235,10 @@
 
 .cart-pagesize-chevron {
   position: absolute;
-  right: 10px;
+  right: 11px;
   pointer-events: none;
-  color: #94A3B8;
-  font-size: 11px;
+  color: #64748B;
+  font-size: 12px;
 }
 
 .cart-pagination-bar {

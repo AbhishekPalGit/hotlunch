@@ -11,11 +11,21 @@ import CreditHistory from './pages/credithistory/CreditHistory';
 import LunchCard from './pages/lunchcard/LunchCard';
 import ProfileSetting from './pages/profileSetting/ProfileSetting';
 import { getProfileApi, getDashboardSummaryApi, getCartApi } from './services/api';
+import {
+  getStoredTenant,
+  setStoredTenant,
+  isMasterLoginSession,
+  setMasterLoginSession,
+} from './utils/validation';
 
 function App() {
   const [isLoggedIn, setIsLoggedIn] = useState(
     () => localStorage.getItem('is_logged_in') === 'true' || !!localStorage.getItem('access_token')
   );
+
+  const [isMasterLogin, setIsMasterLogin] = useState(() => isMasterLoginSession());
+  const [tenantConfig, setTenantConfig] = useState(() => getStoredTenant());
+  const [maintenanceState, setMaintenanceState] = useState({ active: false, message: '' });
 
   const [userName, setUserName] = useState(() => {
     const saved = localStorage.getItem('user_details');
@@ -33,6 +43,20 @@ function App() {
   const [cartItems, setCartItems] = useState([]);
   const [cartTotal, setCartTotal] = useState(0);
   const [cartCount, setCartCount] = useState(0);
+
+  // Listen for global maintenance mode (403 err_controller_11)
+  useEffect(() => {
+    const handleMaintenance = (e) => {
+      setMaintenanceState({
+        active: true,
+        message:
+          e?.detail?.message ||
+          'The school lunch system is currently undergoing scheduled maintenance. Please check back later.',
+      });
+    };
+    window.addEventListener('app:maintenance-mode', handleMaintenance);
+    return () => window.removeEventListener('app:maintenance-mode', handleMaintenance);
+  }, []);
 
   // Sync / refresh Cart from backend API
   const refreshCart = useCallback(async () => {
@@ -152,6 +176,14 @@ function App() {
             setUserName(prev => prev || pName);
           }
         }
+        const tData = sumRaw.data?.tenant || sumRaw.tenant;
+        if (tData && typeof tData === 'object') {
+          setTenantConfig(prev => {
+            const merged = { ...prev, ...tData };
+            setStoredTenant(merged);
+            return merged;
+          });
+        }
       }
     } catch (e) {
       console.log('User data refresh notice in App:', e);
@@ -191,11 +223,23 @@ function App() {
     setCartTotal(0);
   };
 
-  const handleLoginSuccess = (user) => {
+  const handleLoginSuccess = (user, meta = {}) => {
     const fName = user?.firstName || user?.first_name || '';
     const lName = user?.lastName || user?.last_name || '';
     const name = user?.fullName || user?.name || `${fName} ${lName}`.trim() || 'Parent';
     setUserName(name);
+
+    const masterFlag = Boolean(meta.isMasterLogin);
+    setIsMasterLogin(masterFlag);
+    setMasterLoginSession(masterFlag);
+
+    if (meta.tenant && typeof meta.tenant === 'object') {
+      setTenantConfig(meta.tenant);
+      setStoredTenant(meta.tenant);
+    }
+
+    setMaintenanceState({ active: false, message: '' });
+
     setIsLoggedIn(prev => {
       if (prev) {
         refreshUserData();
@@ -211,7 +255,12 @@ function App() {
     localStorage.removeItem('refresh_token');
     localStorage.removeItem('is_logged_in');
     localStorage.removeItem('user_details');
+    localStorage.removeItem('is_master_login');
+    localStorage.removeItem('tenant_config');
     setIsLoggedIn(false);
+    setIsMasterLogin(false);
+    setTenantConfig({});
+    setMaintenanceState({ active: false, message: '' });
     setUserName('');
     setAvailableFunds(0);
     setAmountOwed(0);
@@ -235,13 +284,88 @@ function App() {
     setAmountOwed,
     userName,
     setUserName,
-    refreshUserData
+    refreshUserData,
+    isMasterLogin,
+    tenantConfig,
   };
+
+  // Global Maintenance Mode Overlay when mainmode == 1 (403 err_controller_11)
+  if (maintenanceState.active) {
+    return (
+      <div style={{
+        minHeight: '100vh',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        background: '#F4F7F9',
+        padding: 24,
+      }}>
+        <div style={{
+          background: '#FFFFFF',
+          borderRadius: 16,
+          padding: '44px 36px',
+          maxWidth: 480,
+          width: '100%',
+          textAlign: 'center',
+          boxShadow: '0 12px 32px rgba(0, 0, 0, 0.08)',
+          border: '1px solid #E2E8F0',
+        }}>
+          <div style={{
+            width: 68,
+            height: 68,
+            borderRadius: '50%',
+            background: '#FEF3C7',
+            color: '#D97706',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            fontSize: 32,
+            margin: '0 auto 20px',
+          }}>
+            <i className="lni lni-cog" />
+          </div>
+          <h1 style={{ fontSize: 22, fontWeight: 700, color: '#1E293B', marginBottom: 10 }}>
+            System Maintenance Mode
+          </h1>
+          <p style={{ fontSize: 14, color: '#64748B', lineHeight: 1.6, marginBottom: 26 }}>
+            {maintenanceState.message}
+          </p>
+          <div style={{ display: 'flex', gap: 12, justifyContent: 'center' }}>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => {
+                setMaintenanceState({ active: false, message: '' });
+                if (isLoggedIn) {
+                  refreshUserData();
+                  refreshCart();
+                }
+              }}
+            >
+              Retry Connection
+            </button>
+            {isLoggedIn && (
+              <button
+                type="button"
+                className="btn-cancel"
+                onClick={handleSignOut}
+              >
+                Sign Out
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <Routes>
       <Route path="/login" element={
         isLoggedIn ? <Navigate to="/dashboard" replace /> : <LoginPage onLoginSuccess={handleLoginSuccess} />
+      } />
+      <Route path="/reset-password" element={
+        <LoginPage onLoginSuccess={handleLoginSuccess} initialMode="reset" />
       } />
 
       <Route path="/" element={
@@ -256,6 +380,9 @@ function App() {
             setAvailableFunds={setAvailableFunds}
             setAmountOwed={setAmountOwed}
             onSignOut={handleSignOut}
+            isMasterLogin={isMasterLogin}
+            tenantConfig={tenantConfig}
+            refreshUserData={refreshUserData}
           />
         ) : (
           <Navigate to="/login" replace />
@@ -263,12 +390,14 @@ function App() {
       }>
         <Route index element={<Navigate to="/dashboard" replace />} />
         <Route path="dashboard" element={
-          <Dashboard 
+          <Dashboard
             cartItems={cartItems}
-            setAvailableFunds={setAvailableFunds} 
-            setAmountOwed={setAmountOwed} 
-            addToCart={addToCart} 
-            refreshCart={refreshCart} 
+            setAvailableFunds={setAvailableFunds}
+            setAmountOwed={setAmountOwed}
+            addToCart={addToCart}
+            refreshCart={refreshCart}
+            tenantConfig={tenantConfig}
+            isMasterLogin={isMasterLogin}
           />
         } />
         <Route path="children" element={<ChildrenPage {...sharedProps} />} />
@@ -277,9 +406,15 @@ function App() {
         <Route path="invoice/:orderId" element={<MyOrders {...sharedProps} />} />
         <Route path="shoppingcart" element={<ShoppingCart {...sharedProps} />} />
         <Route path="checkout" element={<Checkout {...sharedProps} />} />
-        <Route path="credithistory" element={<CreditHistory />} />
+        <Route path="credithistory" element={<CreditHistory {...sharedProps} />} />
         <Route path="lunchcard" element={<LunchCard />} />
-        <Route path="profilesetting" element={<ProfileSetting userName={userName} setUserName={setUserName} />} />
+        <Route path="profilesetting" element={
+          <ProfileSetting
+            userName={userName}
+            setUserName={setUserName}
+            isMasterLogin={isMasterLogin}
+          />
+        } />
         <Route path="*" element={<Navigate to="/dashboard" replace />} />
       </Route>
     </Routes>
